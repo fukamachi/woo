@@ -5,5 +5,6 @@
   :components
   ((:file "t/woo")
    (:file "t/ipv6")
-   (:file "t/body-limit"))
+   (:file "t/body-limit")
+   (:file "t/response-headers"))
   :perform (test-op (op c) (symbol-call '#:rove '#:run c)))

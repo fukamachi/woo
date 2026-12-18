@@ -182,6 +182,45 @@
       (write-int-to-date sec 23)))
   *date-header*)
 
+;; RFC 9110 section 5.5: CR, LF and NUL in a field value are replaced with SP.
+(declaim (inline write-header-char))
+(defun write-header-char (socket char)
+  (declare (optimize speed)
+           (type character char))
+  (let ((code (char-code char)))
+    (wev:write-socket-byte socket
+                           (if (or (= code 13) (= code 10) (= code 0) (< 255 code))
+                               #.(char-code #\Space)
+                               code))))
+
+(defun header-string (object)
+  (coerce (typecase object
+            (string object)
+            (symbol (symbol-name object))
+            (otherwise (princ-to-string object)))
+          'simple-string))
+
+(defmacro do-header-chars ((char object) &body body)
+  (let ((string (gensym "STRING")))
+    `(let ((,string (header-string ,object)))
+       (etypecase ,string
+         ((simple-array character (*)) (loop for ,char across ,string do (progn ,@body)))
+         (simple-base-string (loop for ,char across ,string do (progn ,@body)))))))
+
+(defun write-header-name (socket name)
+  (declare (optimize speed))
+  (let ((word-start-p t))
+    (do-header-chars (char name)
+      (write-header-char socket (if word-start-p
+                                    (char-upcase char)
+                                    (char-downcase char)))
+      (setf word-start-p (not (alphanumericp char))))))
+
+(defun write-header-value (socket value)
+  (declare (optimize speed))
+  (do-header-chars (char value)
+    (write-header-char socket char)))
+
 (defun response-headers-bytes (socket status headers &optional keep-alive-p)
   (wev:write-socket-data socket (gethash status *status-line*))
   ;; Send default headers
@@ -197,7 +236,9 @@
 
   (loop for (k v) on headers by #'cddr
         when v
-          do (write-socket-string socket (format nil "~:(~A~): ~A" k v))
+          do (write-header-name socket k)
+             (wev:write-socket-data socket #.(string-to-utf-8-bytes ": "))
+             (write-header-value socket v)
              (write-socket-crlf socket)))
 
 (defun write-response-headers (socket status headers &optional keep-alive-p)
@@ -222,7 +263,7 @@
     (wev:write-socket-data socket (map '(simple-array (unsigned-byte 8) (*))
                                        #'char-code
                                        (format nil "~X~C~C" (utf-8-byte-length chunk) #\Return #\Linefeed)))
-    (write-socket-string socket chunk)
+    (wev:write-socket-data socket (string-to-utf-8-bytes chunk))
     (wev:write-socket-data socket *crlf*)))
 
 (defun finish-response (socket &optional (body *empty-bytes*))
