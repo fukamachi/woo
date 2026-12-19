@@ -12,6 +12,7 @@
                 :free-static-vector)
   (:export :with-event-loop
            :check-event-loop-running
+           :current-dispatcher
 
            :*evloop*
            :*buffer-size*
@@ -30,6 +31,53 @@
 
 (defvar *callbacks* nil)
 (defvar *data-registry* nil)
+(defvar *dispatcher* nil)
+
+(defstruct dispatcher
+  (lock (bt2:make-lock))
+  (loop *evloop*)
+  (watcher (cffi:foreign-alloc '(:struct lev:ev-async)))
+  (count 0)
+  pending)
+
+(cffi:defcallback dispatch-pending :void ((loop :pointer) (watcher :pointer) (events :int))
+  (declare (ignore loop watcher events))
+  ;; Detach one batch. Submissions during callbacks wake a later iteration.
+  (let* ((dispatcher *dispatcher*)
+         (batch (bt2:with-lock-held ((dispatcher-lock dispatcher))
+                  (setf (dispatcher-count dispatcher) 0)
+                  (shiftf (dispatcher-pending dispatcher) nil))))
+    (dolist (callback (nreverse batch))
+      (handler-case (funcall callback)
+        (error (e) (vom:error "Event loop callback failed: ~A" e))))))
+
+(defun current-dispatcher ()
+  ;; Only the owner creates the watcher. Synchronous servers pay no cost.
+  (unless *dispatcher*
+    (let* ((dispatcher (make-dispatcher))
+           (watcher (dispatcher-watcher dispatcher)))
+      (lev:ev-async-init watcher 'dispatch-pending)
+      (lev:ev-async-start *evloop* watcher)
+      (setf *dispatcher* dispatcher)))
+  (let ((dispatcher *dispatcher*))
+    (lambda (callback)
+      (bt2:with-lock-held ((dispatcher-lock dispatcher))
+        (cond
+          ((null (dispatcher-watcher dispatcher)) (values nil :stopped))
+          ((>= (dispatcher-count dispatcher) 4096) (values nil :full))
+          (t
+           (push callback (dispatcher-pending dispatcher))
+           (when (= 1 (incf (dispatcher-count dispatcher)))
+             (lev:ev-async-send (dispatcher-loop dispatcher) (dispatcher-watcher dispatcher)))
+           t))))))
+
+(defun stop-dispatcher (dispatcher)
+  ;; Serialize disposal with the last ev_async_send, including late workers.
+  (bt2:with-lock-held ((dispatcher-lock dispatcher))
+    (let ((watcher (shiftf (dispatcher-watcher dispatcher) nil)))
+      (setf (dispatcher-pending dispatcher) nil)
+      (lev:ev-async-stop *evloop* watcher)
+      (cffi:foreign-free watcher))))
 
 (defun (setf callbacks) (callbacks pointer)
   (setf (gethash pointer *callbacks*) callbacks))
@@ -62,11 +110,13 @@
                                         lev:+EVFLAG-FORKCHECK+
                                         0)))
          (*callbacks* (make-hash-table :test 'eql))
+         (*dispatcher* nil)
          (*data-registry* (make-hash-table :test 'eql))
          (*input-buffer* (make-static-vector *buffer-size*)))
      (unwind-protect (progn
                        ,@body
                        (lev:ev-run *evloop* 0))
+       (when *dispatcher* (stop-dispatcher *dispatcher*))
        (let ((close-socket-fn (intern #.(string :close-socket) (find-package #.(string :woo.ev.socket)))))
          (maphash (lambda (fd socket)
                     (declare (ignore fd))

@@ -57,6 +57,7 @@
                 :if-let)
   (:export :run
            :stop
+           :make-event-loop-dispatcher
            :*buffer-size*
            :*connection-timeout*
            :*default-backlog-size*
@@ -65,6 +66,21 @@
 
 (defvar *default-backlog-size* 128)
 (defvar *default-worker-num* nil)
+
+(defun make-event-loop-dispatcher (socket)
+  "Capture SOCKET's event loop in a Woo request handler. The returned
+function accepts a zero-argument callback from any thread. It returns T if
+queued, or NIL and :FULL or :STOPPED. Callbacks for closed sockets are skipped."
+  (woo.ev.event-loop:check-event-loop-running)
+  (unless (eq socket (gethash (woo.ev.socket::socket-fd socket) wev:*data-registry*))
+    (error "Socket does not belong to this event loop."))
+  (let ((dispatch (woo.ev.event-loop:current-dispatcher)))
+    (lambda (callback)
+      (check-type callback function)
+      (funcall dispatch
+               (lambda ()
+                 (when (wev:socket-open-p socket)
+                   (funcall callback)))))))
 
 (defun run (app &key (debug t)
                      (port 5000) (address "127.0.0.1")

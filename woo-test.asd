@@ -4,6 +4,7 @@
                "rove")
   :components
   ((:file "t/woo")
+   (:file "t/dispatch")
    (:file "t/ipv6")
    (:file "t/body-limit")
    (:file "t/response-headers"))
