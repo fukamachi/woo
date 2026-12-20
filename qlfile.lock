@@ -1,0 +1,8 @@
+("quicklisp" .
+ (:class qlot/source/dist:source-dist
+  :initargs (:distribution "https://beta.quicklisp.org/dist/quicklisp.txt" :%version :latest)
+  :version "2026-11-29"))
+("clack" .
+ (:class qlot/source/github:source-github
+  :initargs (:repos "fukamachi/clack" :ref nil :branch nil :tag nil)
+  :version "github-c9982902bc546ca7acebefa1694d97c6edda97d7"))
