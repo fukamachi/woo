@@ -7,7 +7,8 @@
            :read
            :open)
   (:import-from :cffi
-                :defcfun)
+                :defcfun
+                :foreign-funcall-varargs)
   (:export :close
            :write
            :read

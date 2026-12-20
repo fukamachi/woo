@@ -14,6 +14,9 @@
 (constant (+SF-MNOWAIT+ "SF_MNOWAIT"))
 
 (constant (+O-RDONLY+ "O_RDONLY"))
+(constant (+O-NONBLOCK+ "O_NONBLOCK"))
+(constant (+F-GETFL+ "F_GETFL"))
+(constant (+F-SETFL+ "F_SETFL"))
 (constant (EWOULDBLOCK "EWOULDBLOCK"))
 (constant (EPIPE "EPIPE"))
 (constant (EINTR "EINTR"))

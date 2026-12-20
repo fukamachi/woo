@@ -22,14 +22,11 @@
   (buf :pointer)
   (count :unsigned-int))
 
-(defcfun ("fcntl" %fcntl/noarg) :int
-  (fd  :int)
-  (cmd :int))
+(defun fcntl-getfl (fd)
+  (foreign-funcall-varargs "fcntl" (:int fd :int +F-GETFL+) :int))
 
-(defcfun ("fcntl" %fcntl/int) :int
-  (fd  :int)
-  (cmd :int)
-  (arg :int))
+(defun fcntl-setfl (fd flags)
+  (foreign-funcall-varargs "fcntl" (:int fd :int +F-SETFL+) :int flags :int))
 
 (defcfun ("kill" kill) :int
   (pid :int)
@@ -39,24 +36,20 @@
   (path :string)
   (mode mode-t))
 
-(defconstant F-GETFL 3.)
-(defconstant F-SETFL 4.)
-(defconstant O-NONBLOCK 4.)
-
 (defun set-fd-nonblock (fd enabled)
   (declare (optimize (speed 3) (safety 0)))
-  (let ((current-flags (%fcntl/noarg fd F-GETFL)))
+  (let ((current-flags (fcntl-getfl fd)))
     (declare (type fixnum current-flags))
     (if (< current-flags 0)
         -1
         (let ((new-flags
                 (if enabled
-                    (logxor current-flags O-NONBLOCK)
-                    (logand current-flags (lognot O-NONBLOCK)))))
+                    (logior current-flags +O-NONBLOCK+)
+                    (logandc2 current-flags +O-NONBLOCK+))))
           (declare (type fixnum new-flags))
           (if (= new-flags current-flags)
-              (%fcntl/int fd F-SETFL new-flags)
-              0)))))
+              0
+              (fcntl-setfl fd new-flags))))))
 
 (defcfun (fork "fork") pid-t)
 
