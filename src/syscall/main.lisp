@@ -83,7 +83,7 @@
   (offset :pointer)
   (nbytes size-t))
 #+darwin
-(defcfun (%sendfile "sendfile") ssize-t
+(defcfun (%sendfile "sendfile") :int
   (outfd  :int)
   (infd   :int)
   (offset off-t)
@@ -91,7 +91,7 @@
   (hdtr :pointer)
   (flags :int))
 #+freebsd
-(defcfun (%sendfile "sendfile") ssize-t
+(defcfun (%sendfile "sendfile") :int
   (infd   :int)
   (outfd  :int)
   (offset off-t)
@@ -106,6 +106,19 @@
   (nbytes size-t)
   (offset off-t))
 
+#+(or darwin freebsd)
+(defun sendfile-result (retval sent)
+  "A non-blocking sendfile can fail with EAGAIN or EINTR after it sent part of the file.
+Returns the number of octets sent then, so that the caller does not send them again."
+  (declare (type fixnum retval sent))
+  (if (and (= retval -1)
+           (not (and (plusp sent)
+                     (let ((errno (errno)))
+                       (or (= errno EAGAIN)
+                           (= errno EINTR))))))
+      -1
+      sent))
+
 (defun sendfile (infd outfd offset nbytes)
   #+linux
   (cffi:with-foreign-object (off 'off-t)
@@ -115,17 +128,11 @@
   (cffi:with-foreign-object (len 'off-t)
     (setf (cffi:mem-aref len 'off-t) nbytes)
     (let ((retval (%sendfile infd outfd offset len (cffi:null-pointer) 0)))
-      (declare (type fixnum retval))
-      (if (= retval -1)
-          -1
-          (cffi:mem-aref len 'off-t))))
+      (sendfile-result retval (cffi:mem-aref len 'off-t))))
   #+freebsd
   (cffi:with-foreign-object (sbytes 'off-t)
     (let ((retval (%sendfile infd outfd offset nbytes (cffi:null-pointer) sbytes +SF-MNOWAIT+)))
-      (declare (type fixnum retval))
-      (if (= retval -1)
-          -1
-          (cffi:mem-aref sbytes 'off-t))))
+      (sendfile-result retval (cffi:mem-aref sbytes 'off-t))))
   #-(or linux darwin freebsd)
   (let ((bufsize (min nbytes 65536)))
     (cffi:with-foreign-object (buf :unsigned-char bufsize)
