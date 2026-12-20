@@ -19,6 +19,15 @@
   (declare (ignore env))
   *response*)
 
+(defun wait-for-reply (socket seconds)
+  "Waits up to SECONDS for input on SOCKET.  USOCKET:WAIT-FOR-INPUT can return
+earlier than its timeout with nothing to read."
+  (loop with deadline = (+ (get-internal-real-time)
+                           (* seconds internal-time-units-per-second))
+        for left = (/ (- deadline (get-internal-real-time)) internal-time-units-per-second)
+        while (plusp left)
+          thereis (usocket:wait-for-input socket :timeout left :ready-only t)))
+
 (defun raw-response (response)
   "Return the bytes Woo sends for RESPONSE, as a string with one character for each byte."
   (setf *response* response)
@@ -33,7 +42,7 @@
            (finish-output stream)
            (map 'string #'code-char
                 ;; Woo leaves the connection open after a streaming response.
-                (loop while (usocket:wait-for-input socket :timeout 3 :ready-only t)
+                (loop while (wait-for-reply socket 3)
                       for byte = (read-byte stream nil nil)
                       while byte
                       collect byte)))
