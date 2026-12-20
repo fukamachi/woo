@@ -22,16 +22,26 @@ jobs:
           ROSWELL_INSTALL_DIR: /usr
         run: |
           curl -L https://raw.githubusercontent.com/roswell/roswell/master/scripts/install-for-ci.sh | sh
-      - name: Install Ultralisp
-        run: ros -e '(ql-dist:install-dist "http://dist.ultralisp.org/" :prompt nil)'
-      - name: Install Rove
-        run: ros install rove
-      - name: Run tests
-        env:
-          LISP: ${{ matrix.lisp }}
+          mkdir -p "$HOME/.local/bin"
+          printf '#!/bin/sh\nexec ros run -- "$@"\n' > "$HOME/.local/bin/sbcl"
+          chmod u+x "$HOME/.local/bin/sbcl"
+      - name: Install Qlot
         run: |
-          PATH="~/.roswell/bin:$PATH"
-          rove woo-test.asd
+          installer="$RUNNER_TEMP/qlot-installer-1.8.7.sh"
+          curl --fail --silent --show-error --location --output "$installer" \
+            https://github.com/fukamachi/qlot/releases/download/1.8.7/qlot-installer-1.8.7.sh
+          test -s "$installer"
+          QLOT_BIN_DIR="$HOME/.local/bin" sh "$installer"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Install dependencies
+        run: qlot install
+      - name: Run tests
+        run: |
+          qlot exec ros run -- --disable-debugger \
+            --eval '(asdf:load-asd (merge-pathnames "woo.asd" (uiop:getcwd)))' \
+            --eval '(asdf:load-asd (merge-pathnames "woo-test.asd" (uiop:getcwd)))' \
+            --eval '(ql:quickload :woo-test)' \
+            --eval '(uiop:quit (if (rove:run :woo-test) 0 1))'
 
   macos:
     name: sbcl-bin on macOS
@@ -49,13 +59,24 @@ jobs:
           LISP: sbcl-bin
         run: |
           curl -L https://raw.githubusercontent.com/roswell/roswell/master/scripts/install-for-ci.sh | sh
-      - name: Install Ultralisp
-        run: ros -e '(ql-dist:install-dist "http://dist.ultralisp.org/" :prompt nil)'
+          mkdir -p "$HOME/.local/bin"
+          printf '#!/bin/sh\nexec ros run -- "$@"\n' > "$HOME/.local/bin/sbcl"
+          chmod u+x "$HOME/.local/bin/sbcl"
+      - name: Install Qlot
+        run: |
+          installer="$RUNNER_TEMP/qlot-installer-1.8.7.sh"
+          curl --fail --silent --show-error --location --output "$installer" \
+            https://github.com/fukamachi/qlot/releases/download/1.8.7/qlot-installer-1.8.7.sh
+          test -s "$installer"
+          QLOT_BIN_DIR="$HOME/.local/bin" sh "$installer"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Install dependencies
+        run: qlot install
       - name: Run tests
         run: |
           prefix="$(brew --prefix)"
           export CPATH="$prefix/include" LIBRARY_PATH="$prefix/lib" WOO_LIBDIR="$prefix/lib/"
-          ros run -- --disable-debugger \
+          qlot exec ros run -- --disable-debugger \
             --eval '(format t "~&~A ~A on ~A~%" (lisp-implementation-type) (lisp-implementation-version) (machine-type))' \
             --eval '(ql:quickload :cffi)' \
             --eval '(push (uiop:getenv-pathname "WOO_LIBDIR") cffi:*foreign-library-directories*)' \
