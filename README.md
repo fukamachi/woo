@@ -54,6 +54,32 @@ Remember to pass ":debug nil" to turn off the debugger mode on production enviro
   :worker-num 4)
 ```
 
+### Completing a response from another thread
+
+Capture a dispatcher in the request handler. A worker can then submit a
+zero-argument function to the socket's event loop. Call the Clack responder
+and any streaming writer **on the loop**, not from the worker.
+
+```common-lisp
+(lambda (env)
+  (let ((dispatch (woo:make-event-loop-dispatcher (getf env :clack.io))))
+    (lambda (respond)
+      (bt2:make-thread
+       (lambda ()
+         (let ((result (do-blocking-work)))
+           (unless (funcall dispatch
+                            (lambda ()
+                              (funcall respond `(200 (:content-type "text/plain") (,result)))))
+             (warn "Could not queue response"))))))))
+```
+
+Use a worker pool for sustained workloads. Dispatch returns `T` on enqueue
+or `NIL` and `:full` (4,096 callbacks pending on this loop) or `:stopped`.
+Callbacks run in submission order and should be short. A closed socket
+or loop shutdown can discard queued work; acceptance is not delivery.
+Keep cleanup independent of these callbacks. Do not retain a dispatcher
+beyond the response lifetime on a keep-alive connection.
+
 ### SSL Support
 
 Use SSL key arguments of `woo:run` or `clack:clackup`.
