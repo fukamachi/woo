@@ -32,3 +32,34 @@ jobs:
         run: |
           PATH="~/.roswell/bin:$PATH"
           rove woo-test.asd
+
+  macos:
+    name: sbcl-bin on macOS
+    runs-on: macos-latest
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install libev
+        run: brew install libev
+      - name: Generate server certificates
+        run: sh ./t/generate-certificates.sh
+      - name: Install Roswell
+        env:
+          LISP: sbcl-bin
+        run: |
+          curl -L https://raw.githubusercontent.com/roswell/roswell/master/scripts/install-for-ci.sh | sh
+      - name: Install Ultralisp
+        run: ros -e '(ql-dist:install-dist "http://dist.ultralisp.org/" :prompt nil)'
+      - name: Run tests
+        run: |
+          prefix="$(brew --prefix)"
+          export CPATH="$prefix/include" LIBRARY_PATH="$prefix/lib" WOO_LIBDIR="$prefix/lib/"
+          ros run -- --disable-debugger \
+            --eval '(format t "~&~A ~A on ~A~%" (lisp-implementation-type) (lisp-implementation-version) (machine-type))' \
+            --eval '(ql:quickload :cffi)' \
+            --eval '(push (uiop:getenv-pathname "WOO_LIBDIR") cffi:*foreign-library-directories*)' \
+            --eval '(asdf:load-asd (merge-pathnames "woo.asd" (uiop:getcwd)))' \
+            --eval '(asdf:load-asd (merge-pathnames "woo-test.asd" (uiop:getcwd)))' \
+            --eval '(ql:quickload :woo-test)' \
+            --eval '(uiop:quit (if (rove:run :woo-test) 0 1))'
