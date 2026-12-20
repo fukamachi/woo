@@ -125,4 +125,7 @@
             (ok (equal "HTTP/1.1 200 OK" (receive-response other))))
           (multiple-value-bind (status body) (receive-response slow)
             (ok (equal "HTTP/1.1 200 OK" status))
-            (ok (null (mismatch content body)))))))))
+            ;; Compare outside OK, which would print both bodies on failure.
+            (let ((position (and body (mismatch content body))))
+              (ok (and body (null position))
+                  (format nil "The body is the file (first difference: ~A)" position)))))))))
