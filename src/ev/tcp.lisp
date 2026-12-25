@@ -13,6 +13,7 @@
                 :with-connection-guard
                 :socket-ssl-handle
                 :socket-fd
+                :socket-open-p
                 :socket-read-cb
                 :socket-read-watcher
                 :socket-timeout-timer
@@ -146,7 +147,10 @@
            (setf (socket-last-activity socket) (lev:ev-now *evloop*))
            (when read-cb
              (funcall (the function read-cb) socket *input-buffer* :start 0 :end n))
-           (unless (= n buffer-len)
+           ;; READ-CB can close SOCKET.  Its TLS handle is free then, and its descriptor
+           ;; can be another connection's.
+           (unless (and (= n buffer-len)
+                        (socket-open-p socket))
              (return))))))))
 
 (define-c-callback tcp-read-cb :void ((evloop :pointer) (watcher :pointer) (events :int))

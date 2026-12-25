@@ -23,7 +23,6 @@
       (ssl-set-accept-state handle)
       (when *default-cipher-list*
         (ssl-set-cipher-list handle *default-cipher-list*))
-      (setf (socket-ssl-handle socket) handle)
       ;; OpenSSL keeps its errors in a queue of the thread.  Left there, they would be
       ;; taken for errors of the thread's other connections.
       (handler-bind ((error (lambda (e)
@@ -34,4 +33,7 @@
            handle
            ssl-key-file
            ssl-cert-file)))
+      ;; Last: WITH-NEW-SSL frees the handle after an error, and CLOSE-SOCKET frees the
+      ;; one SOCKET has.
+      (setf (socket-ssl-handle socket) handle)
       socket)))

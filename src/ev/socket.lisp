@@ -130,8 +130,20 @@
     (cffi:foreign-free write-watcher)
     (cffi:foreign-free timeout-timer)))
 
+(defun free-ssl-handle (socket)
+  (let ((ssl-handle (socket-ssl-handle socket)))
+    (when ssl-handle
+      ;; SSL_free takes a lock that all the connections share.  Clack stops a server by
+      ;; destroying its thread, and a thread that ended in there would keep the lock.
+      (#+sbcl sb-sys:without-interrupts
+       #-sbcl progn
+        (setf (socket-ssl-handle socket) nil)
+        #-woo-no-ssl
+        (cl+ssl::ssl-free ssl-handle)))))
+
 (defun release-socket (socket)
   (free-watchers socket)
+  (free-ssl-handle socket)
   (let ((fd (socket-fd socket)))
     (wsys:close fd)
     (remove-pointer-from-registry fd))
