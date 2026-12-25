@@ -27,6 +27,7 @@
                 :ev-io-init
                 :ev-io-start
                 :ev-io-stop
+                :ev-feed-event
                 :ev-timer
                 :ev-timer-stop
                 :+EV-READ+
@@ -53,6 +54,10 @@
            :socket-close-cb
            :socket-open-p
            :socket-ssl-handle
+           :socket-pipeline
+           :socket-after-write-cb
+           :socket-release-cb
+           :socket-read-paused-p
            :call-ssl
            :check-socket-open
 
@@ -62,6 +67,10 @@
            :flush-buffer
            :with-async-writing
            :send-static-file
+           :ready-for-response-p
+           :pause-reading
+           :resume-reading
+           :wake-writer
            :close-socket
            :with-connection-guard))
 (in-package :woo.ev.socket)
@@ -86,6 +95,15 @@
   ;; True after a protocol error or a system error of the TLS connection.
   (ssl-failed-p nil :type boolean)
   (open-p t :type boolean)
+
+  ;; What the user of the socket keeps for its requests.
+  pipeline
+  ;; Called on the event loop with the socket after each write event for its output, also
+  ;; one that sent nothing.  A direct ASYNC-WRITE does not call it.
+  (after-write-cb nil :type (or null function))
+  ;; Called with the socket when it is closed.  Unlike CLOSE-CB, it is not for applications.
+  (release-cb nil :type (or null function))
+  (read-paused-p nil :type boolean)
 
   (buffer (make-output-buffer #+lispworks :output #+lispworks :static))
   (sendfile-fd nil :type (or null fixnum))
@@ -192,7 +210,12 @@ Return its result, and as the second value the code of SSL_get_error if it is no
   (let ((sendfile-fd (socket-sendfile-fd socket)))
     (when sendfile-fd
       (wsys:close sendfile-fd)
-      (setf (socket-sendfile-fd socket) nil))))
+      (setf (socket-sendfile-fd socket) nil)))
+  (let ((release-cb (socket-release-cb socket)))
+    (setf (socket-release-cb socket) nil
+          (socket-after-write-cb socket) nil)
+    (when release-cb
+      (funcall release-cb socket))))
 
 (defun close-socket (socket)
   (when (socket-open-p socket)
@@ -232,6 +255,34 @@ unless *DEBUG* is true, log the error and close SOCKET, which can be NIL."
 (defun check-socket-open (socket)
   (unless (socket-open-p socket)
     (error 'socket-closed)))
+
+(defconstant +output-limit+ (* 64 1024)
+  "The next response of a connection waits while this many bytes wait to be sent.")
+
+(defun ready-for-response-p (socket)
+  "True if SOCKET is open, its file is sent, and not much waits to be sent."
+  (and (socket-open-p socket)
+       (null (socket-sendfile-fd socket))
+       (< (fast-io::output-buffer-len (socket-buffer socket)) +output-limit+)))
+
+(defun pause-reading (socket)
+  (unless (socket-read-paused-p socket)
+    (setf (socket-read-paused-p socket) t)
+    (lev:ev-io-stop *evloop* (socket-read-watcher socket))))
+
+(defun resume-reading (socket)
+  (when (socket-read-paused-p socket)
+    (setf (socket-read-paused-p socket) nil)
+    (let ((watcher (socket-read-watcher socket)))
+      (lev:ev-io-start *evloop* watcher)
+      ;; OpenSSL can hold data that it has read from the descriptor already.  No event
+      ;; would come for that.
+      (when (socket-ssl-handle socket)
+        (lev:ev-feed-event *evloop* watcher lev:+EV-READ+)))))
+
+(defun wake-writer (socket)
+  "Have AFTER-WRITE-CB of SOCKET called on a later turn of the event loop."
+  (lev:ev-io-start *evloop* (socket-write-watcher socket)))
 
 (defun write-socket-data (socket data &key (start 0) (end (length data))
                                         (write-cb nil write-cb-specified-p))
@@ -439,7 +490,10 @@ unless *DEBUG* is true, log the error and close SOCKET, which can be NIL."
       (return-from async-write-cb))
 
     (with-connection-guard (socket)
-      (async-write socket))))
+      (async-write socket)
+      (let ((after-write-cb (socket-after-write-cb socket)))
+        (when after-write-cb
+          (funcall (the function after-write-cb) socket))))))
 
 (defmacro with-async-writing ((socket &key write-cb force-streaming) &body body)
   `(progn

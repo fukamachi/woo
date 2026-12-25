@@ -15,6 +15,7 @@
            :kill
            :chmod
            :set-fd-nonblock
+           :peer-closed-p
            :EWOULDBLOCK
            :EPIPE
            :EINTR

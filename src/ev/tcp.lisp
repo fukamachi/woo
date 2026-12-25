@@ -17,6 +17,7 @@
                 :socket-open-p
                 :socket-read-cb
                 :socket-read-watcher
+                :socket-read-paused-p
                 :socket-timeout-timer
                 :socket-last-activity)
   (:import-from :woo.ev.condition
@@ -152,7 +153,8 @@
            ;; READ-CB can close SOCKET.  Its TLS handle is free then, and its descriptor
            ;; can be another connection's.
            (unless (and (= n buffer-len)
-                        (socket-open-p socket))
+                        (socket-open-p socket)
+                        (not (socket-read-paused-p socket)))
              (return))))))))
 
 (define-c-callback tcp-read-cb :void ((evloop :pointer) (watcher :pointer) (events :int))

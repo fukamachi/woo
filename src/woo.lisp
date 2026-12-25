@@ -53,8 +53,7 @@
                 :utf-8-byte-length)
   (:import-from :alexandria
                 :hash-table-plist
-                :copy-stream
-                :if-let)
+                :copy-stream)
   (:export :run
            :stop
            :make-event-loop-dispatcher
@@ -174,10 +173,16 @@ queued, or NIL and :FULL or :STOPPED. Callbacks for closed sockets are skipped."
           (start-multithread-server)
           (start-singlethread-server)))))
 
+(defun ignore-data (data &key start end)
+  (declare (ignore data start end)))
+
+(defun refuse (socket status message)
+  "Answer STATUS after the requests that came before, and close SOCKET.  Nothing more of
+its data is parsed."
+  (setf (wev:socket-data socket) #'ignore-data)
+  (add-request socket (make-request :refusal (cons status message) :close-p t)))
+
 (defun respond-and-close (socket status message)
-  (setf (wev:socket-data socket)
-        (lambda (data &key start end)
-          (declare (ignore data start end))))
   (let ((body (string-to-utf-8-bytes message)))
     (wev:with-async-writing (socket :write-cb #'wev:close-socket)
       (write-response-headers socket status
@@ -186,6 +191,11 @@ queued, or NIL and :FULL or :STOPPED. Callbacks for closed sockets are skipped."
       (wev:write-socket-data socket body))))
 
 (defun read-cb (socket data &key (start 0) (end (length data)))
+  (parse-data socket data start end)
+  ;; Not from the parser: it goes on to the end of DATA and can't wait for a response.
+  (run-requests socket))
+
+(defun parse-data (socket data start end)
   (let ((parser (wev:socket-data socket)))
     (block nil
       (handler-bind (((or fast-http:cb-headers-complete fast-http:cb-body)
@@ -193,15 +203,15 @@ queued, or NIL and :FULL or :STOPPED. Callbacks for closed sockets are skipped."
                          (let ((cause (slot-value e 'error)))
                            (when (typep cause 'buffer-limit-exceeded)
                              (vom:error "~A" cause)
-                             (respond-and-close socket 413 "413 Request Entity Too Large")
+                             (refuse socket 413 "413 Request Entity Too Large")
                              (return))))))
         (handler-case (funcall parser data :start start :end end)
           (unsupported-http-version (e)
             (vom:error "~A" e)
-            (respond-and-close socket 505 "505 HTTP Version Not Supported"))
+            (refuse socket 505 "505 HTTP Version Not Supported"))
           (fast-http:parsing-error (e)
             (vom:error "HTTP parse error: ~A" e)
-            (respond-and-close socket 400 "400 Bad Request")))))))
+            (refuse socket 400 "400 Bad Request")))))))
 
 ;; A PARSING-ERROR, so that it ends the parsing of the connection's data.  READ-CB
 ;; answers 505.
@@ -247,6 +257,9 @@ queued, or NIL and :FULL or :STOPPED. Callbacks for closed sockets are skipped."
   (let ((http (make-http-request))
         (body-buffer (make-smart-buffer))
         (server-protocol nil))
+    (setf (woo.ev.socket:socket-pipeline socket) (make-pipeline)
+          (woo.ev.socket:socket-after-write-cb socket) #'run-requests
+          (woo.ev.socket:socket-release-cb socket) #'discard-requests)
     (setf (wev:socket-close-cb socket)
           (lambda (socket)
             (declare (ignore socket))
@@ -278,40 +291,172 @@ queued, or NIL and :FULL or :STOPPED. Callbacks for closed sockets are skipped."
                              (write-to-buffer body-buffer (subseq data start end) 0 (- end start))
                              (write-to-buffer body-buffer data start end)))
                        :finish-callback
-                       (flet ((main (env)
-                                (if *debug*
-                                    (funcall *app* env)
-                                    (if-let (res (handler-case (funcall *app* env)
-                                                   (error (error)
-                                                     (vom:error "~A" error)
-                                                     nil)))
-                                      res
-                                      '(500 nil nil)))))
-                         (lambda ()
-                           (block result
-                             (let ((raw-body (finalize-buffer body-buffer))
-                                   (delayed nil))
-                               (delete-stream-file raw-body)
-                               (setq body-buffer (make-smart-buffer))
-                               (unwind-protect
-                                    (handler-bind
-                                        ((error ;; handle errors inside woo
-                                           (lambda (e)
-                                             (unless (or *debug*
-                                                         ;; READ-CB answers this one.
-                                                         (typep e 'invalid-request))
-                                               (vom:crit "~A" e)
-                                               (return-from result (handle-response http socket '(500 nil nil)))))))
-                                      (let ((env (nconc (list :raw-body raw-body)
-                                                        (handle-request http socket server-protocol))))
-                                        (let ((res (main env)))
-                                          (prog1 (handle-response http socket res)
-                                            (setq delayed (functionp res))))))
-                                 (unless delayed
-                                   (close raw-body)))))))))))
+                       (lambda ()
+                         (let ((raw-body (finalize-buffer body-buffer))
+                               (request nil))
+                           (delete-stream-file raw-body)
+                           (setq body-buffer (make-smart-buffer))
+                           (unwind-protect
+                                (setf request
+                                      (make-request
+                                       :env (nconc (list :raw-body raw-body)
+                                                   (handle-request http socket server-protocol))
+                                       :raw-body raw-body
+                                       :minor-version (http-minor-version http)
+                                       :method (http-method http)
+                                       :close-p (close-requested-p http)))
+                             (unless request
+                               (close raw-body)))
+                           (add-request socket request)))))))
 
 (defun stop (server)
   (wev:close-tcp-server server))
+
+
+;;
+;; Pipelining
+
+;; The parser goes through all the data of a read at once.  The requests it finds wait here
+;; and are given to the application one at a time.
+(defstruct request
+  env
+  ;; Kept apart from ENV, where the application can put another stream.
+  (raw-body nil)
+  minor-version
+  method
+  ;; True if the connection is to be closed after the response.
+  (close-p nil)
+  ;; A status and a message to answer with, for data that is no request.  The application
+  ;; is not called.
+  (refusal nil))
+
+(defstruct pipeline
+  ;; The requests waiting, the oldest first, and the last cons of the list.
+  (waiting '() :type list)
+  (last nil :type list)
+  ;; The request whose response is not complete yet.
+  (current nil)
+  ;; True after the last response of the connection.
+  (closing-p nil))
+
+(defun close-requested-p (http)
+  (or (= (http-minor-version http) 0)
+      (string-equal (gethash "connection" (http-headers http)) "close")))
+
+(defun close-raw-body (request)
+  (let ((raw-body (request-raw-body request)))
+    (when raw-body
+      (close raw-body))))
+
+(defun add-request (socket request)
+  (let ((pipeline (woo.ev.socket:socket-pipeline socket))
+        (new (list request)))
+    (cond
+      ((or (pipeline-closing-p pipeline)
+           (not (wev:socket-open-p socket)))
+       (close-raw-body request))
+      ((pipeline-waiting pipeline)
+       (setf (cdr (pipeline-last pipeline)) new
+             (pipeline-last pipeline) new))
+      (t
+       (setf (pipeline-waiting pipeline) new
+             (pipeline-last pipeline) new)))))
+
+(defun discard-requests (socket)
+  (let ((pipeline (woo.ev.socket:socket-pipeline socket)))
+    (mapc #'close-raw-body (shiftf (pipeline-waiting pipeline) '()))
+    (setf (pipeline-last pipeline) nil)))
+
+(defconstant +peer-check-interval+ 0.001d0
+  "Seconds between two looks whether the client is gone, while the requests of one read
+are run.")
+
+(defun run-requests (socket)
+  "Give the waiting requests of SOCKET to the application, as long as each gets its
+response at once and not much output waits.  Otherwise reading stops.  This is
+called again after some output was sent."
+  (let* ((pipeline (woo.ev.socket:socket-pipeline socket))
+         (waited (woo.ev.socket:socket-read-paused-p socket))
+         ;; Not EV-NOW, which stands still while the application runs, and not
+         ;; GET-INTERNAL-REAL-TIME, which can be some milliseconds behind.
+         ;; NIL for at most one request: it needs a look only after a wait, which WAITED says.
+         (looked (when (rest (pipeline-waiting pipeline))
+                   (lev:ev-time))))
+    (loop while (and (pipeline-waiting pipeline)
+                     (null (pipeline-current pipeline))
+                     (woo.ev.socket:ready-for-response-p socket))
+          do (if (and (or waited
+                          ;; ABS, as the clock can be set back.
+                          (and looked
+                               (<= +peer-check-interval+
+                                   (abs (- (lev:ev-time) looked)))))
+                      (progn
+                        (setf waited nil
+                              looked (lev:ev-time))
+                        ;; The read watcher, which would notice, can be stopped.
+                        (wsys:peer-closed-p (woo.ev.socket::socket-fd socket))))
+                 (wev:close-socket socket)
+                 (run-request socket (pop (pipeline-waiting pipeline)))))
+    (when (wev:socket-open-p socket)
+      (if (pipeline-waiting pipeline)
+          (woo.ev.socket:pause-reading socket)
+          (woo.ev.socket:resume-reading socket)))))
+
+(defun run-request (socket request)
+  (setf (pipeline-current (woo.ev.socket:socket-pipeline socket)) request)
+  (if (request-refusal request)
+      (destructuring-bind (status . message) (request-refusal request)
+        (respond-and-close socket status message)
+        (finish-request socket request))
+      (let ((delayed nil))
+        (unwind-protect
+             (block result
+               (handler-bind
+                   ((error ;; handle errors inside woo
+                      (lambda (e)
+                        (unless *debug*
+                          (vom:crit "~A" e)
+                          (return-from result
+                            ;; Not after a complete response: it would be taken for the
+                            ;; response of the next request.
+                            (when (eq request
+                                      (pipeline-current (woo.ev.socket:socket-pipeline socket)))
+                              (handle-response request socket '(500 nil nil))))))))
+                 (let ((res (call-app (request-env request))))
+                   (handle-response request socket res)
+                   (setq delayed (functionp res)))))
+          (unless delayed
+            (close-raw-body request))))))
+
+(defun call-app (env)
+  (if *debug*
+      (funcall *app* env)
+      (or (handler-case (funcall *app* env)
+            (error (error)
+              (vom:error "~A" error)
+              nil))
+          '(500 nil nil))))
+
+(defun finish-request (socket request)
+  "Note that the response of REQUEST is complete, though not all sent.  The next request
+is not run from here, which can be deep in a call of the application."
+  (let ((pipeline (woo.ev.socket:socket-pipeline socket)))
+    (when (eq request (pipeline-current pipeline))
+      (setf (pipeline-current pipeline) nil)
+      (when (request-close-p request)
+        (setf (pipeline-closing-p pipeline) t)
+        (discard-requests socket))
+      (when (and (wev:socket-open-p socket)
+                 (woo.ev.socket:socket-read-paused-p socket))
+        (woo.ev.socket:wake-writer socket)))))
+
+(defun take-over (socket callback)
+  "Give the data of SOCKET to CALLBACK from now on.  What follows the request that is
+being answered is not HTTP any more, so no request is run after it."
+  (setf (wev:socket-data socket) callback)
+  (discard-requests socket)
+  (when (wev:socket-open-p socket)
+    (woo.ev.socket:resume-reading socket)))
 
 
 ;;
@@ -438,13 +583,13 @@ a chunked one if chunked is anywhere in the list."
 ;;
 ;; Handling responses
 
-(defun handle-response (http socket clack-res)
+(defun handle-response (request socket clack-res)
   (handler-case
       (etypecase clack-res
-        (list (handle-normal-response http socket clack-res))
+        (list (handle-normal-response request socket clack-res))
         (function (funcall clack-res (lambda (clack-res)
                                        (handler-case
-                                           (handle-normal-response http socket clack-res)
+                                           (handle-normal-response request socket clack-res)
                                          (wev:socket-closed ()))))))
     (wev:tcp-error (e)
       (vom:error "~A" e))))
@@ -468,24 +613,29 @@ a chunked one if chunked is anywhere in the list."
   (with-open-file (in path)
     (file-length in)))
 
-(defun make-streaming-writer (socket)
+(defun make-streaming-writer (request socket)
   (lambda (body &key (start 0 has-start) (end nil has-end) (close nil))
-    (if body
-        (wev:with-async-writing (socket :force-streaming t)
-          (etypecase body
-            (string
-             (write-string-body-chunk socket
-                                      (if (or has-start has-end)
-                                          (subseq body start end)
-                                          body)))
-            (vector (write-body-chunk socket body
-                                      :start start
-                                      :end (or end (length body)))))
+    (let ((write-cb (and close
+                         (request-close-p request)
+                         #'wev:close-socket)))
+      (if body
+          (wev:with-async-writing (socket :write-cb write-cb :force-streaming t)
+            (etypecase body
+              (string
+               (write-string-body-chunk socket
+                                        (if (or has-start has-end)
+                                            (subseq body start end)
+                                            body)))
+              (vector (write-body-chunk socket body
+                                        :start start
+                                        :end (or end (length body)))))
+            (when close
+              (finish-response socket *empty-chunk*)))
           (when close
-            (finish-response socket *empty-chunk*)))
-        (when close
-          (wev:with-async-writing (socket)
-            (finish-response socket *empty-chunk*))))))
+            (wev:with-async-writing (socket :write-cb write-cb)
+              (finish-response socket *empty-chunk*)))))
+    (when close
+      (finish-request socket request))))
 
 (defun list-body-chunk-to-octets (chunk)
   (typecase chunk
@@ -494,10 +644,9 @@ a chunked one if chunked is anywhere in the list."
     (otherwise
      (warn "Invalid data in Clack response: ~S" chunk))))
 
-(defun handle-normal-response (http socket clack-res)
+(defun handle-normal-response (request socket clack-res)
   (let ((no-body '#:no-body)
-        (close (or (= (http-minor-version http) 0)
-                   (string-equal (gethash "connection" (http-headers http)) "close"))))
+        (close (request-close-p request)))
     (destructuring-bind (status headers &optional (body no-body))
         clack-res
       (when (eq body no-body)
@@ -506,7 +655,7 @@ a chunked one if chunked is anywhere in the list."
         (wev:with-async-writing (socket)
           (write-response-headers socket status headers))
         (return-from handle-normal-response
-          (make-streaming-writer socket)))
+          (make-streaming-writer request socket)))
 
       (etypecase body
         (null
@@ -566,7 +715,7 @@ a chunked one if chunked is anywhere in the list."
                       do (wev:write-socket-data socket data)))
              (t
               (cond
-                ((= (http-minor-version http) 1)
+                ((= (request-minor-version request) 1)
                  ;; Transfer-Encoding: chunked
                  (response-headers-bytes socket status headers (not close))
                  (wev:write-socket-data socket #.(string-to-utf-8-bytes "Transfer-Encoding: chunked"))
@@ -608,13 +757,16 @@ a chunked one if chunked is anywhere in the list."
              (write-socket-string socket (write-to-string (length body)))
              (write-socket-crlf socket))
            (write-socket-crlf socket)
-           (wev:write-socket-data socket body)))))))
+           (wev:write-socket-data socket body))))
+      (finish-request socket request)
+      nil)))
 
 (defmethod clack.socket:read-callback ((socket woo.ev.socket:socket))
   (wev:socket-data socket))
 
 (defmethod (setf clack.socket:read-callback) (callback (socket woo.ev.socket:socket))
-  (setf (wev:socket-data socket) callback))
+  (take-over socket callback)
+  callback)
 
 (defmethod clack.socket:write-sequence-to-socket ((socket woo.ev.socket:socket) data &key callback)
   (woo.ev.socket:check-socket-open socket)
