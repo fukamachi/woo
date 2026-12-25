@@ -13,5 +13,7 @@
    (:file "t/request-target")
    (:file "t/http-version")
    (:file "t/connection-error")
-   (:file "t/file-size"))
+   (:file "t/file-size")
+   (:file "t/host-port")
+   (:file "t/host-forms"))
   :perform (test-op (op c) (symbol-call '#:rove '#:run c)))

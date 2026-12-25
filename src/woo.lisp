@@ -214,10 +214,17 @@ queued, or NIL and :FULL or :STOPPED. Callbacks for closed sockets are skipped."
 
 ;; A PARSING-ERROR, so that it ends the parsing of the connection's data and READ-CB
 ;; answers 400, as for any other request that can't be parsed.
-(define-condition invalid-request-target (parsing-error)
+(define-condition invalid-request (parsing-error) ())
+
+(define-condition invalid-request-target (invalid-request)
   ((cause :initarg :cause))
   (:report (lambda (condition stream)
              (format stream "Invalid request target: ~A" (slot-value condition 'cause)))))
+
+(define-condition invalid-host-header (invalid-request)
+  ((host :initarg :host))
+  (:report (lambda (condition stream)
+             (format stream "Invalid port in the Host header: ~S" (slot-value condition 'host)))))
 
 (defun http-version-keyword (major minor)
   (cond
@@ -279,7 +286,7 @@ queued, or NIL and :FULL or :STOPPED. Callbacks for closed sockets are skipped."
                                            (lambda (e)
                                              (unless (or *debug*
                                                          ;; READ-CB answers this one.
-                                                         (typep e 'invalid-request-target))
+                                                         (typep e 'invalid-request))
                                                (vom:crit "~A" e)
                                                (return-from result (handle-response http socket '(500 nil nil)))))))
                                       (let ((env (nconc (list :raw-body raw-body)
@@ -297,28 +304,53 @@ queued, or NIL and :FULL or :STOPPED. Callbacks for closed sockets are skipped."
 ;;
 ;; Handling requests
 
-(defun parse-host-header (host)
-  (declare (type simple-string host)
-           (optimize (speed 3) (safety 0)))
-  (let ((pos (position #\: host :from-end t)))
-    (unless pos
-      (return-from parse-host-header
-        (values host nil)))
+(defun parse-port (string start)
+  "Return the port number written in STRING from START to its end, or NIL if it isn't one."
+  (declare (type simple-string string)
+           (type fixnum start))
+  (let ((port 0))
+    (declare (type (integer 0 655359) port))
+    (loop for i from start below (length string)
+          for char = (char string i)
+          do (unless (char<= #\0 char #\9)
+               (return-from parse-port nil))
+             (setf port (+ (* 10 port)
+                           (- (char-code char) (char-code #\0))))
+             (when (< 65535 port)
+               (return-from parse-port nil)))
+    port))
 
-    (locally (declare (type fixnum pos))
-      (let ((port (loop with port of-type fixnum = 0
-                        for i from (1+ pos) to (1- (length host))
-                        for char = (aref host i)
-                        do (if (digit-char-p char)
-                               (setq port (+ (* 10 port)
-                                             (- (char-code char) (char-code #\0))))
-                               (return nil))
-                        finally
-                           (return port))))
-        (if port
-            (values (subseq host 0 pos)
-                    port)
-            (values host nil))))))
+(defun unbracketed-ipv6-p (host)
+  (and (< 1 (count #\: host))
+       (every (lambda (char)
+                (or (digit-char-p char 16)
+                    (find char ":.")))
+              host)))
+
+(defun parse-host-header (host)
+  "Return the name and the port of HOST.  The port is NIL when HOST has none."
+  (declare (type simple-string host))
+  (let* ((host (string-right-trim '(#\Space #\Tab) host)) ; fast-http leaves them
+         (bracket (and (string/= host "")
+                       (char= (char host 0) #\[)
+                       (position #\] host)))
+         (colon (position #\: host :from-end t :start (or bracket 0))))
+    (cond
+      ((null colon)
+       (values host nil))
+      ((= (1+ colon) (length host))
+       (values (subseq host 0 colon) nil))
+      (t
+       (let ((port (parse-port host (1+ colon))))
+         (cond
+           (port
+            (values (subseq host 0 colon) port))
+           ;; What follows the last colon is the end of the address, as in fe80::a.
+           ((and (unbracketed-ipv6-p host)
+                 (notevery #'digit-char-p (subseq host (1+ colon))))
+            (values host nil))
+           (t
+            (error 'invalid-host-header :host host))))))))
 
 (defun parse-request-target (target)
   "Return the decoded path and the query of TARGET."
