@@ -12,5 +12,6 @@
    (:file "t/error-report")
    (:file "t/request-target")
    (:file "t/http-version")
-   (:file "t/connection-error"))
+   (:file "t/connection-error")
+   (:file "t/file-size"))
   :perform (test-op (op c) (symbol-call '#:rove '#:run c)))

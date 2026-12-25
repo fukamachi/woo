@@ -386,11 +386,8 @@ queued, or NIL and :FULL or :STOPPED. Callbacks for closed sockets are skipped."
       (vom:error "~A" e))))
 
 #+sbcl
-(defvar *stat* (make-instance 'sb-posix:stat))
-#+sbcl
 (defun fd-file-size (fd)
-  (sb-posix:fstat fd *stat*)
-  (sb-posix:stat-size *stat*))
+  (sb-posix:stat-size (sb-posix:fstat fd)))
 #+ccl
 (defun fd-file-size (fd)
   (multiple-value-bind (successp mode size)
