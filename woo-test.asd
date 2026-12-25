@@ -8,5 +8,7 @@
    (:file "t/nonblock")
    (:file "t/ipv6")
    (:file "t/body-limit")
-   (:file "t/response-headers"))
+   (:file "t/response-headers")
+   (:file "t/error-report")
+   (:file "t/request-target"))
   :perform (test-op (op c) (symbol-call '#:rove '#:run c)))

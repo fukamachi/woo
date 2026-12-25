@@ -203,6 +203,13 @@ queued, or NIL and :FULL or :STOPPED. Callbacks for closed sockets are skipped."
 (define-condition woo-error (simple-error) ())
 (define-condition invalid-http-version (woo-error) ())
 
+;; A PARSING-ERROR, so that it ends the parsing of the connection's data and READ-CB
+;; answers 400, as for any other request that can't be parsed.
+(define-condition invalid-request-target (parsing-error)
+  ((cause :initarg :cause))
+  (:report (lambda (condition stream)
+             (format stream "Invalid request target: ~A" (slot-value condition 'cause)))))
+
 (defun error-invalid-http-version (major minor)
   (error 'invalid-http-version
            :format-control "INVALID-HTTP-VERSION: major ~A minor ~A"
@@ -246,7 +253,7 @@ queued, or NIL and :FULL or :STOPPED. Callbacks for closed sockets are skipped."
                                     (funcall *app* env)
                                     (if-let (res (handler-case (funcall *app* env)
                                                    (error (error)
-                                                     (vom:error (princ-to-string error))
+                                                     (vom:error "~A" error)
                                                      nil)))
                                       res
                                       '(500 nil nil)))))
@@ -260,8 +267,10 @@ queued, or NIL and :FULL or :STOPPED. Callbacks for closed sockets are skipped."
                                     (handler-bind
                                         ((error ;; handle errors inside woo
                                            (lambda (e)
-                                             (unless *debug*
-                                               (vom:crit (princ-to-string e))
+                                             (unless (or *debug*
+                                                         ;; READ-CB answers this one.
+                                                         (typep e 'invalid-request-target))
+                                               (vom:crit "~A" e)
                                                (return-from result (handle-response http socket '(500 nil nil)))))))
                                       (let ((env (nconc (list :raw-body raw-body)
                                                         (handle-request http socket))))
@@ -301,15 +310,28 @@ queued, or NIL and :FULL or :STOPPED. Callbacks for closed sockets are skipped."
                     port)
             (values host nil))))))
 
+(defun parse-request-target (target)
+  "Return the decoded path and the query of TARGET."
+  (handler-case
+      (multiple-value-bind (scheme userinfo hostname port path query)
+          (quri:parse-uri target)
+        (declare (ignore scheme userinfo hostname port))
+        (values (if (and (stringp path)
+                         (string/= path ""))
+                    (quri:url-decode path :lenient t)
+                    "/")
+                query))
+    (error (e)
+      (error 'invalid-request-target :cause e))))
+
 (defun handle-request (http socket)
   (let ((host (gethash "host" (http-headers http)))
         (headers (http-headers http))
         (uri (http-resource http)))
     (declare (type simple-string uri))
 
-    (multiple-value-bind (scheme userinfo hostname port path query fragment)
-        (quri:parse-uri uri)
-      (declare (ignore scheme userinfo hostname port fragment))
+    (multiple-value-bind (path query)
+        (parse-request-target uri)
       (multiple-value-bind (server-name server-port)
           (if (stringp host)
               (parse-host-header host)
@@ -319,10 +341,7 @@ queued, or NIL and :FULL or :STOPPED. Callbacks for closed sockets are skipped."
               :server-name server-name
               :server-port (or server-port 80)
               :server-protocol (http-version-keyword (http-major-version http) (http-minor-version http))
-              :path-info (if (and (stringp path)
-                                  (string/= path ""))
-                             (quri:url-decode path :lenient t)
-                             "/")
+              :path-info path
               :query-string query
               :url-scheme "http"
               :remote-addr (socket-remote-addr socket)
@@ -354,7 +373,7 @@ queued, or NIL and :FULL or :STOPPED. Callbacks for closed sockets are skipped."
                                            (handle-normal-response http socket clack-res)
                                          (wev:socket-closed ()))))))
     (wev:tcp-error (e)
-      (vom:error (princ-to-string e)))))
+      (vom:error "~A" e))))
 
 #+sbcl
 (defvar *stat* (make-instance 'sb-posix:stat))
