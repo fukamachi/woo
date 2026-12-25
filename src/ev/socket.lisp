@@ -407,10 +407,18 @@ unless *DEBUG* is true, log the error and close SOCKET, which can be NIL."
             `(lev:ev-io-start *evloop* (socket-write-watcher ,socket))))))
 
 (defun send-static-file (socket fd size)
+  "Send the SIZE bytes of the file open at FD after what is buffered for SOCKET.  FD is
+SOCKET's from here on: it is closed once it is sent, with SOCKET, or right away if
+SOCKET is closed already."
   (with-slots (sendfile-fd sendfile-size sendfile-offset) socket
-    (when sendfile-fd
-      (warn "Trying to send another file while sending a file.")
-      (wsys:close sendfile-fd))
-    (setf sendfile-fd fd
-          sendfile-size size
-          sendfile-offset 0)))
+    (cond
+      ((socket-open-p socket)
+       (when sendfile-fd
+         (warn "Trying to send another file while sending a file.")
+         (wsys:close sendfile-fd))
+       (setf sendfile-fd fd
+             sendfile-size size
+             sendfile-offset 0))
+      ;; RELEASE-SOCKET has run, so nothing else would close it.
+      (t
+       (wsys:close fd)))))

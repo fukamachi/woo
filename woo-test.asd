@@ -21,5 +21,6 @@
    (:file "t/repeated-length")
    (:file "t/short-file")
    (:file "t/empty-file")
-   (:file "t/closed-watcher"))
+   (:file "t/closed-watcher")
+   (:file "t/file-descriptors"))
   :perform (test-op (op c) (symbol-call '#:rove '#:run c)))

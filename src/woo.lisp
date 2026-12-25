@@ -532,19 +532,26 @@ a chunked one if chunked is anywhere in the list."
                   ;; Future task: Use OpenSSL's SSL_sendfile which uses Kernel TLS.
                   (wev:write-socket-stream socket in)))))
            (t
-            (let* ((fd (wsys:open body))
-                   (size #+lispworks (sys:file-size body)
-                         #+(or sbcl ccl) (fd-file-size fd)
-                         #-(or sbcl ccl lispworks) (file-size body)))
-              (unless (getf headers :content-length)
-                (setf (getf headers :content-length) size))
-              (unless (getf headers :content-type)
-                (setf (getf headers :content-type) (mimes:mime body)))
-              (wev:with-async-writing (socket :write-cb (and close
-                                                             (lambda (socket)
-                                                               (wev:close-socket socket))))
-                (write-response-headers socket status headers (not close))
-                (woo.ev.socket:send-static-file socket fd size))))))
+            (let ((fd (wsys:open body))
+                  (handed-over nil))
+              ;; An error before SOCKET takes FD, as from a status that has no status
+              ;; line, must not leave it open.
+              (unwind-protect
+                   (let ((size #+lispworks (sys:file-size body)
+                               #+(or sbcl ccl) (fd-file-size fd)
+                               #-(or sbcl ccl lispworks) (file-size body)))
+                     (unless (getf headers :content-length)
+                       (setf (getf headers :content-length) size))
+                     (unless (getf headers :content-type)
+                       (setf (getf headers :content-type) (mimes:mime body)))
+                     (wev:with-async-writing (socket :write-cb (and close
+                                                                    (lambda (socket)
+                                                                      (wev:close-socket socket))))
+                       (write-response-headers socket status headers (not close))
+                       (woo.ev.socket:send-static-file socket fd size)
+                       (setf handed-over t)))
+                (unless handed-over
+                  (wsys:close fd)))))))
         (list
          (wev:with-async-writing (socket :write-cb (and close
                                                         (lambda (socket)
