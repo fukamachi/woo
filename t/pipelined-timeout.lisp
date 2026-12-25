@@ -61,11 +61,13 @@ the one of the body of the request that was answered.")
     (with-connection (stream)
       ;; The server stops reading, so this blocks until the connection is closed.
       (let* ((sent nil)
+             (request (post-request "/post"))
              (sender (bt2:make-thread
                       (lambda ()
-                        (setf sent (null (apply #'send stream
-                                                (loop repeat 2000
-                                                      collect (post-request "/post")))))))))
+                        ;; The same string each time: one string of all the requests
+                        ;; would take much of the heap that the server runs in too.
+                        (setf sent (loop repeat 2000
+                                         never (send stream request)))))))
         (unwind-protect
              (progn
                (ok (wait-until (lambda () *held*) :timeout 20)
