@@ -53,6 +53,7 @@
            :socket-close-cb
            :socket-open-p
            :socket-ssl-handle
+           :call-ssl
            :check-socket-open
 
            :write-socket-data
@@ -82,6 +83,8 @@
   (write-cb nil :type (or null function))
   (close-cb nil :type (or null function))
   (ssl-handle nil :type (or null cffi:foreign-pointer))
+  ;; True after a protocol error or a system error of the TLS connection.
+  (ssl-failed-p nil :type boolean)
   (open-p t :type boolean)
 
   (buffer (make-output-buffer #+lispworks :output #+lispworks :static))
@@ -130,6 +133,36 @@
     (cffi:foreign-free write-watcher)
     (cffi:foreign-free timeout-timer)))
 
+#-woo-no-ssl
+(progn
+  ;; cl+ssl has no binding of these.
+  (cl+ssl::define-crypto-function ("ERR_clear_error" err-clear-error)
+      :void)
+  (cl+ssl::define-ssl-function ("SSL_set_shutdown" ssl-set-shutdown)
+      :void
+    (ssl cl+ssl::ssl-pointer)
+    (mode :int))
+  (defconstant +ssl-sent-shutdown+ 1)
+
+  (defun call-ssl (function socket buffer size)
+    "Call FUNCTION, which is SSL_read or SSL_write, for the TLS connection of SOCKET.
+Return its result, and as the second value the code of SSL_get_error if it is not positive."
+    (declare (type function function))
+    (let ((ssl-handle (socket-ssl-handle socket)))
+      ;; OpenSSL keeps its errors in a queue of the thread, and SSL_get_error takes any
+      ;; error in there for one of this call.  Another connection can have left it.
+      (err-clear-error)
+      (let ((n (funcall function ssl-handle buffer size)))
+        (declare (type fixnum n))
+        (if (plusp n)
+            n
+            (let ((code (cl+ssl::ssl-get-error ssl-handle n)))
+              (declare (type fixnum code))
+              (when (or (= code cl+ssl::+ssl-error-ssl+)
+                        (= code cl+ssl::+ssl-error-syscall+))
+                (setf (socket-ssl-failed-p socket) t))
+              (values n code)))))))
+
 (defun free-ssl-handle (socket)
   (let ((ssl-handle (socket-ssl-handle socket)))
     (when ssl-handle
@@ -139,7 +172,12 @@
        #-sbcl progn
         (setf (socket-ssl-handle socket) nil)
         #-woo-no-ssl
-        (cl+ssl::ssl-free ssl-handle)))))
+        (progn
+          ;; SSL_free drops the session of a connection that is not marked as shut down,
+          ;; and the client could not resume it.  That is right only after an error.
+          (unless (socket-ssl-failed-p socket)
+            (ssl-set-shutdown ssl-handle +ssl-sent-shutdown+))
+          (cl+ssl::ssl-free ssl-handle))))))
 
 (defun release-socket (socket)
   (free-watchers socket)
@@ -261,38 +299,36 @@ unless *DEBUG* is true, log the error and close SOCKET, which can be NIL."
 (defun flush-buffer (socket)
   (declare (optimize speed))
   (check-socket-open socket)
-  (let ((data (finish-output-buffer (socket-buffer socket)))
-        (fd (socket-fd socket)))
-    (declare (type (simple-array (unsigned-byte 8) (*)) data))
+  (let* ((data (finish-output-buffer (socket-buffer socket)))
+         (fd (socket-fd socket))
+         (len (length data))
+         (completedp nil)
+         (ssl-handle (socket-ssl-handle socket)))
+    (declare (type (simple-array (unsigned-byte 8) (*)) data)
+             (type fixnum len))
     (cffi:with-pointer-to-vector-data (data-sap data)
-      (let* ((len (length data))
-             (completedp nil)
-             (ssl-handle (socket-ssl-handle socket))
-             (n
-               #+woo-no-ssl
-               (wsys:write fd data-sap len)
-               #-woo-no-ssl
-               (if ssl-handle
-                   (cl+ssl::ssl-write ssl-handle
-                                      data-sap
-                                      len)
-                   (wsys:write fd data-sap len))))
-        (declare (type fixnum len)
-                 (type fixnum n))
+      (multiple-value-bind (n ssl-error)
+          #+woo-no-ssl
+          (wsys:write fd data-sap len)
+          #-woo-no-ssl
+          (if ssl-handle
+              (call-ssl #'cl+ssl::ssl-write socket data-sap len)
+              (wsys:write fd data-sap len))
+        (declare (type fixnum n)
+                 (ignorable ssl-error))
         (case n
           (-1
            (if ssl-handle
                #+woo-no-ssl (close-socket socket)
                #-woo-no-ssl
-               (let ((errno (cl+ssl::ssl-get-error ssl-handle n)))
-                 (declare (type fixnum errno))
+               (locally (declare (type fixnum ssl-error))
                  (cond
-                   ((or (= errno cl+ssl::+ssl-error-zero-return+)
-                        (= errno cl+ssl::+ssl-error-ssl+))
+                   ((or (= ssl-error cl+ssl::+ssl-error-zero-return+)
+                        (= ssl-error cl+ssl::+ssl-error-ssl+))
                     (close-socket socket))
-                   ((= errno cl+ssl::+ssl-error-want-write+))
+                   ((= ssl-error cl+ssl::+ssl-error-want-write+))
                    (t
-                    (vom:error "Unexpected error (Code: ~D)" errno)
+                    (vom:error "Unexpected error (Code: ~D)" ssl-error)
                     (close-socket socket))))
                (let ((errno (wsys:errno)))
                  (return-from flush-buffer

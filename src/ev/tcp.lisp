@@ -12,6 +12,7 @@
                 :close-socket
                 :with-connection-guard
                 :socket-ssl-handle
+                #-woo-no-ssl :call-ssl
                 :socket-fd
                 :socket-open-p
                 :socket-read-cb
@@ -98,28 +99,29 @@
         (read-cb (socket-read-cb socket))
         (ssl-handle (socket-ssl-handle socket)))
     (loop
-      (let ((n
-              #+woo-no-ssl
-              (wsys:read fd (static-vectors:static-vector-pointer *input-buffer*) buffer-len)
-              #-woo-no-ssl
-              (if ssl-handle
-                  (cl+ssl::ssl-read ssl-handle (static-vectors:static-vector-pointer *input-buffer*) buffer-len)
-                  (wsys:read fd (static-vectors:static-vector-pointer *input-buffer*) buffer-len))))
-        (declare (type fixnum n))
+      (multiple-value-bind (n ssl-error)
+          #+woo-no-ssl
+          (wsys:read fd (static-vectors:static-vector-pointer *input-buffer*) buffer-len)
+          #-woo-no-ssl
+          (if ssl-handle
+              (call-ssl #'cl+ssl::ssl-read socket
+                        (static-vectors:static-vector-pointer *input-buffer*) buffer-len)
+              (wsys:read fd (static-vectors:static-vector-pointer *input-buffer*) buffer-len))
+        (declare (type fixnum n)
+                 (ignorable ssl-error))
         (case n
           (-1
            (if ssl-handle
                #+woo-no-ssl (close-socket socket)
                #-woo-no-ssl
-               (let ((errno (cl+ssl::ssl-get-error ssl-handle n)))
-                 (declare (type fixnum errno))
+               (locally (declare (type fixnum ssl-error))
                  (cond
-                   ((or (= errno cl+ssl::+ssl-error-zero-return+)
-                        (= errno cl+ssl::+ssl-error-ssl+))
+                   ((or (= ssl-error cl+ssl::+ssl-error-zero-return+)
+                        (= ssl-error cl+ssl::+ssl-error-ssl+))
                     (close-socket socket))
-                   ((= errno cl+ssl::+ssl-error-want-read+))
+                   ((= ssl-error cl+ssl::+ssl-error-want-read+))
                    (t
-                    (vom:error "Unexpected error (Code: ~D)" errno)
+                    (vom:error "Unexpected error (Code: ~D)" ssl-error)
                     (close-socket socket))))
                (let ((errno (wsys:errno)))
                  (declare (type fixnum errno))

@@ -25,5 +25,7 @@
    (:file "t/file-descriptors")
    (:file "t/tls-free")
    (:file "t/tls-bad-certificate")
-   (:file "t/read-after-close"))
+   (:file "t/read-after-close")
+   (:file "t/tls-error-queue")
+   (:file "t/tls-session-resume"))
   :perform (test-op (op c) (symbol-call '#:rove '#:run c)))
