@@ -196,12 +196,21 @@ queued, or NIL and :FULL or :STOPPED. Callbacks for closed sockets are skipped."
                              (respond-and-close socket 413 "413 Request Entity Too Large")
                              (return))))))
         (handler-case (funcall parser data :start start :end end)
+          (unsupported-http-version (e)
+            (vom:error "~A" e)
+            (respond-and-close socket 505 "505 HTTP Version Not Supported"))
           (fast-http:parsing-error (e)
             (vom:error "HTTP parse error: ~A" e)
             (respond-and-close socket 400 "400 Bad Request")))))))
 
-(define-condition woo-error (simple-error) ())
-(define-condition invalid-http-version (woo-error) ())
+;; A PARSING-ERROR, so that it ends the parsing of the connection's data.  READ-CB
+;; answers 505.
+(define-condition unsupported-http-version (parsing-error)
+  ((major :initarg :major)
+   (minor :initarg :minor))
+  (:report (lambda (condition stream)
+             (with-slots (major minor) condition
+               (format stream "Unsupported HTTP version: ~A.~A" major minor)))))
 
 ;; A PARSING-ERROR, so that it ends the parsing of the connection's data and READ-CB
 ;; answers 400, as for any other request that can't be parsed.
@@ -210,22 +219,16 @@ queued, or NIL and :FULL or :STOPPED. Callbacks for closed sockets are skipped."
   (:report (lambda (condition stream)
              (format stream "Invalid request target: ~A" (slot-value condition 'cause)))))
 
-(defun error-invalid-http-version (major minor)
-  (error 'invalid-http-version
-           :format-control "INVALID-HTTP-VERSION: major ~A minor ~A"
-           :format-arguments (list major minor)))
-
 (defun http-version-keyword (major minor)
-  (unless (= major 1)
-    (error-invalid-http-version major minor))
-  (case minor
-    (1 :HTTP/1.1)
-    (0 :HTTP/1.0)
-    (otherwise (error-invalid-http-version major minor))))
+  (cond
+    ((and (= major 1) (= minor 1)) :HTTP/1.1)
+    ((and (= major 1) (= minor 0)) :HTTP/1.0)
+    (t (error 'unsupported-http-version :major major :minor minor))))
 
 (defun setup-parser (socket)
   (let ((http (make-http-request))
-        (body-buffer (make-smart-buffer)))
+        (body-buffer (make-smart-buffer))
+        (server-protocol nil))
     (setf (wev:socket-close-cb socket)
           (lambda (socket)
             (declare (ignore socket))
@@ -235,6 +238,13 @@ queued, or NIL and :FULL or :STOPPED. Callbacks for closed sockets are skipped."
                  (delete-stream-file raw-body))))))
     (setf (wev:socket-data socket)
           (make-parser http
+                       :first-line-callback
+                       (lambda ()
+                         (setf server-protocol
+                               (http-version-keyword (http-major-version http) (http-minor-version http)))
+                         ;; fast-http leaves the version alone when a request line has none.
+                         ;; Don't let the next request on the connection take this one's.
+                         (setf (http-major-version http) 0))
                        :header-callback
                        (lambda (headers)
                          (declare (ignore headers))
@@ -273,7 +283,7 @@ queued, or NIL and :FULL or :STOPPED. Callbacks for closed sockets are skipped."
                                                (vom:crit "~A" e)
                                                (return-from result (handle-response http socket '(500 nil nil)))))))
                                       (let ((env (nconc (list :raw-body raw-body)
-                                                        (handle-request http socket))))
+                                                        (handle-request http socket server-protocol))))
                                         (let ((res (main env)))
                                           (prog1 (handle-response http socket res)
                                             (setq delayed (functionp res))))))
@@ -324,7 +334,7 @@ queued, or NIL and :FULL or :STOPPED. Callbacks for closed sockets are skipped."
     (error (e)
       (error 'invalid-request-target :cause e))))
 
-(defun handle-request (http socket)
+(defun handle-request (http socket server-protocol)
   (let ((host (gethash "host" (http-headers http)))
         (headers (http-headers http))
         (uri (http-resource http)))
@@ -340,7 +350,7 @@ queued, or NIL and :FULL or :STOPPED. Callbacks for closed sockets are skipped."
               :script-name ""
               :server-name server-name
               :server-port (or server-port 80)
-              :server-protocol (http-version-keyword (http-major-version http) (http-minor-version http))
+              :server-protocol server-protocol
               :path-info path
               :query-string query
               :url-scheme "http"

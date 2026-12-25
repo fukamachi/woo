@@ -10,5 +10,6 @@
    (:file "t/body-limit")
    (:file "t/response-headers")
    (:file "t/error-report")
-   (:file "t/request-target"))
+   (:file "t/request-target")
+   (:file "t/http-version"))
   :perform (test-op (op c) (symbol-call '#:rove '#:run c)))

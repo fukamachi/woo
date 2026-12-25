@@ -16,11 +16,10 @@ earlier than its timeout with nothing to read."
         while (plusp left)
           thereis (usocket:wait-for-input socket :timeout left :ready-only t)))
 
-(defun raw-replies (targets &key close)
-  "Send a GET request for each of TARGETS in one write on a new connection, with a
-Connection: close header if CLOSE is true.  Return what comes back until the
-connection closes or nothing more comes for 10 seconds, and whether the connection
-was closed."
+(defun exchange (lines)
+  "Send LINES, each ended by CRLF, in one write on a new connection.  Return what
+comes back until the connection closes or nothing more comes for 10 seconds, and
+whether the connection was closed."
   (let* ((socket (usocket:socket-connect "127.0.0.1" *clack-test-access-port*
                                          :element-type '(unsigned-byte 8)))
          (stream (usocket:socket-stream socket))
@@ -30,12 +29,8 @@ was closed."
            (write-sequence
             (map '(vector (unsigned-byte 8)) #'char-code
                  (format nil "~{~A~C~C~}"
-                         (loop for target in targets
-                               append (loop for line in `(,(format nil "GET ~A HTTP/1.1" target)
-                                                          "Host: localhost"
-                                                          ,@(and close '("Connection: close"))
-                                                          "")
-                                            append (list line #\Return #\Newline)))))
+                         (loop for line in lines
+                               append (list line #\Return #\Newline))))
             stream)
            (finish-output stream)
            (let ((bytes (loop while (wait-for-reply socket 10)
@@ -46,6 +41,15 @@ was closed."
                               collect byte)))
              (values (map 'string #'code-char bytes) closed)))
       (usocket:socket-close socket))))
+
+(defun raw-replies (targets &key close)
+  "EXCHANGE a GET request for each of TARGETS, with a Connection: close header if
+CLOSE is true."
+  (exchange (loop for target in targets
+                  append `(,(format nil "GET ~A HTTP/1.1" target)
+                           "Host: localhost"
+                           ,@(and close '("Connection: close"))
+                           ""))))
 
 (defun status-p (status raw)
   "True if RAW is a single response with STATUS."
