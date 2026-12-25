@@ -10,6 +10,7 @@
   (:import-from :woo.ev.socket
                 :make-socket
                 :close-socket
+                :with-connection-guard
                 :socket-ssl-handle
                 :socket-fd
                 :socket-read-cb
@@ -91,13 +92,10 @@
 (declaim (type double-float *connection-timeout*))
 (defvar *connection-timeout* (coerce (* 15 60) 'double-float))
 
-(define-c-callback tcp-read-cb :void ((evloop :pointer) (watcher :pointer) (events :int))
-  (declare (ignore evloop events))
-  (let* ((fd (io-fd watcher))
-         (buffer-len (length *input-buffer*))
-         (socket (deref-data-from-pointer fd))
-         (read-cb (socket-read-cb socket))
-         (ssl-handle (socket-ssl-handle socket)))
+(defun read-from-socket (socket fd)
+  (let ((buffer-len (length *input-buffer*))
+        (read-cb (socket-read-cb socket))
+        (ssl-handle (socket-ssl-handle socket)))
     (loop
       (let ((n
               #+woo-no-ssl
@@ -150,6 +148,13 @@
              (funcall (the function read-cb) socket *input-buffer* :start 0 :end n))
            (unless (= n buffer-len)
              (return))))))))
+
+(define-c-callback tcp-read-cb :void ((evloop :pointer) (watcher :pointer) (events :int))
+  (declare (ignore evloop events))
+  (let* ((fd (io-fd watcher))
+         (socket (deref-data-from-pointer fd)))
+    (with-connection-guard (socket)
+      (read-from-socket socket fd))))
 
 (define-c-callback timeout-cb :void ((evloop :pointer) (timer :pointer) (events :int))
   (declare (ignore events))
@@ -228,16 +233,23 @@
       (otherwise
        #-linux (set-fd-nonblock client-fd t)
 
-       ;; In case the client disappeared before closing the socket,
-       ;; a socket object remains in the data registry.
-       ;; I need to check if OS is gonna reuse the file descriptor.
-       (let ((existing-socket (deref-data-from-pointer client-fd)))
-         (when existing-socket
-           (close-socket existing-socket)))
-       (multiple-value-bind (remote-addr remote-port)
-           (get-remote-addr-and-port)
-         (let ((socket (make-socket :fd client-fd :tcp-read-cb 'tcp-read-cb
-                                    :remote-addr remote-addr :remote-port remote-port)))
+       (let ((socket nil))
+         (with-connection-guard (socket)
+           (unwind-protect
+                (progn
+                  ;; In case the client disappeared before closing the socket,
+                  ;; a socket object remains in the data registry.
+                  ;; I need to check if OS is gonna reuse the file descriptor.
+                  (let ((existing-socket (deref-data-from-pointer client-fd)))
+                    (when existing-socket
+                      (close-socket existing-socket)))
+                  (multiple-value-bind (remote-addr remote-port)
+                      (get-remote-addr-and-port)
+                    (setf socket
+                          (make-socket :fd client-fd :tcp-read-cb 'tcp-read-cb
+                                       :remote-addr remote-addr :remote-port remote-port))))
+             (unless socket
+               (wsys:close client-fd)))
            (let* ((callbacks (callbacks fd))
                   (read-cb (getf callbacks :read-cb))
                   (connect-cb (getf callbacks :connect-cb)))

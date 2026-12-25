@@ -19,6 +19,8 @@
                 :ECONNRESET)
   (:import-from :woo.ev.condition
                 :socket-closed)
+  (:import-from :woo.specials
+                :*debug*)
   (:import-from :lev
                 :ev-now
                 :ev-io
@@ -59,7 +61,8 @@
            :flush-buffer
            :with-async-writing
            :send-static-file
-           :close-socket))
+           :close-socket
+           :with-connection-guard))
 (in-package :woo.ev.socket)
 
 (defstruct (socket (:constructor %make-socket))
@@ -100,6 +103,9 @@
                     'async-write-cb
                     fd
                     lev:+EV-WRITE+)
+    ;; CLOSE-SOCKET stops the timer, also when the socket never got to start it.
+    (wsys:bzero (socket-timeout-timer socket)
+                (cffi:foreign-type-size '(:struct lev:ev-timer)))
     socket))
 
 (declaim (inline socket-read-watcher socket-write-watcher socket-timeout-timer))
@@ -124,26 +130,54 @@
     (cffi:foreign-free write-watcher)
     (cffi:foreign-free timeout-timer)))
 
+(defun release-socket (socket)
+  (free-watchers socket)
+  (let ((fd (socket-fd socket)))
+    (wsys:close fd)
+    (remove-pointer-from-registry fd))
+  (setf (socket-read-cb socket) nil
+        (socket-write-cb socket) nil
+        (socket-buffer socket) nil
+        (socket-data socket) nil)
+  (let ((sendfile-fd (socket-sendfile-fd socket)))
+    (when sendfile-fd
+      (wsys:close sendfile-fd)
+      (setf (socket-sendfile-fd socket) nil))))
+
 (defun close-socket (socket)
   (when (socket-open-p socket)
     (setf (socket-open-p socket) nil)
     (let ((close-cb (socket-close-cb socket)))
-      (when close-cb
-        (setf (socket-close-cb socket) nil)
-        (funcall close-cb socket)))
-    (free-watchers socket)
-    (let ((fd (socket-fd socket)))
-      (wsys:close fd)
-      (remove-pointer-from-registry fd))
-    (setf (socket-read-cb socket) nil
-          (socket-write-cb socket) nil
-          (socket-buffer socket) nil
-          (socket-data socket) nil)
-    (let ((sendfile-fd (socket-sendfile-fd socket)))
-      (when sendfile-fd
-        (wsys:close sendfile-fd)
-        (setf (socket-sendfile-fd socket) nil))))
+      (setf (socket-close-cb socket) nil)
+      ;; An error in CLOSE-CB must not keep the descriptor open.
+      (unwind-protect (when close-cb
+                        (funcall close-cb socket))
+        (release-socket socket))))
   t)
+
+(defun log-connection-error (error)
+  (handler-case (vom:error "Closing the connection: ~A" error)
+    ;; The report of ERROR can fail, and so can the log.
+    (error ()
+      (ignore-errors
+       (vom:error "Closing the connection: ~S" (type-of error))))))
+
+(defun close-failed-socket (socket error)
+  (log-connection-error error)
+  (when socket
+    (handler-case (close-socket socket)
+      (error (e) (log-connection-error e)))))
+
+(defmacro with-connection-guard ((socket) &body body)
+  "Run BODY, the work of a libev callback for the connection SOCKET.  An error that
+left the callback would end the event loop, and all its connections with it.  So,
+unless *DEBUG* is true, log the error and close SOCKET, which can be NIL."
+  (let ((run (gensym "RUN")))
+    `(flet ((,run () ,@body))
+       (if *debug*
+           (,run)
+           (handler-case (,run)
+             (error (e) (close-failed-socket ,socket e)))))))
 
 (defun check-socket-open (socket)
   (unless (socket-open-p socket)
@@ -349,7 +383,8 @@
       (cffi:foreign-free io)
       (return-from async-write-cb))
 
-    (async-write socket)))
+    (with-connection-guard (socket)
+      (async-write socket))))
 
 (defmacro with-async-writing ((socket &key write-cb force-streaming) &body body)
   `(progn

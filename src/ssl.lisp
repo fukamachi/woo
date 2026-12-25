@@ -24,9 +24,14 @@
       (when *default-cipher-list*
         (ssl-set-cipher-list handle *default-cipher-list*))
       (setf (socket-ssl-handle socket) handle)
-      (with-pem-password ((or ssl-key-password ""))
-        (install-key-and-cert
-         handle
-         ssl-key-file
-         ssl-cert-file))
+      ;; OpenSSL keeps its errors in a queue of the thread.  Left there, they would be
+      ;; taken for errors of the thread's other connections.
+      (handler-bind ((error (lambda (e)
+                              (declare (ignore e))
+                              (cl+ssl::read-ssl-error-queue))))
+        (with-pem-password ((or ssl-key-password ""))
+          (install-key-and-cert
+           handle
+           ssl-key-file
+           ssl-cert-file)))
       socket)))

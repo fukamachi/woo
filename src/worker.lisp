@@ -53,7 +53,8 @@
   (loop with queue = (worker-queue *worker*)
         until (queue-empty-p queue)
         for socket = (dequeue queue)
-        do (funcall (worker-process-fn *worker*) socket)))
+        do (woo.ev.socket:with-connection-guard (socket)
+             (funcall (worker-process-fn *worker*) socket))))
 
 (cffi:defcallback worker-stop :void ((evloop :pointer) (listener :pointer) (events :int))
   (declare (ignore listener events))

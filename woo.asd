@@ -31,7 +31,7 @@
                  (:file "queue")
                  (:module "ev-packages"
                   :pathname "ev"
-                  :depends-on ("syscall" "llsocket")
+                  :depends-on ("syscall" "llsocket" "specials")
                   :components
                   ((:file "event-loop")
                    (:file "socket" :depends-on ("event-loop" "condition" "util"))

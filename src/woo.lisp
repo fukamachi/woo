@@ -233,9 +233,9 @@ queued, or NIL and :FULL or :STOPPED. Callbacks for closed sockets are skipped."
           (lambda (socket)
             (declare (ignore socket))
             (unless (buffer-on-memory-p body-buffer)
+              ;; Don't open the file for it: there may be no descriptor left.
               (ignore-errors
-               (with-open-stream (raw-body (finalize-buffer body-buffer))
-                 (delete-stream-file raw-body))))))
+               (delete-file (smart-buffer::buffer-disk-buffer body-buffer))))))
     (setf (wev:socket-data socket)
           (make-parser http
                        :first-line-callback

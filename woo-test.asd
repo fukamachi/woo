@@ -11,5 +11,6 @@
    (:file "t/response-headers")
    (:file "t/error-report")
    (:file "t/request-target")
-   (:file "t/http-version"))
+   (:file "t/http-version")
+   (:file "t/connection-error"))
   :perform (test-op (op c) (symbol-call '#:rove '#:run c)))
