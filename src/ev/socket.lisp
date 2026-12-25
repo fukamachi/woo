@@ -340,6 +340,13 @@ unless *DEBUG* is true, log the error and close SOCKET, which can be NIL."
               (vom:error "Unexpected error (Code: ~D)" errno)
               (close-socket socket)
               t)))))
+      ;; Nothing left to send before SIZE is reached: the file was cut.  The response
+      ;; can't be completed.  A file of 0 bytes is complete with N = 0.
+      ((and (= n 0)
+            (< offset (socket-sendfile-size socket)))
+       (vom:error "The file ended at ~D of its ~D bytes" offset (socket-sendfile-size socket))
+       (close-socket socket)
+       t)
       (t
        (setf (socket-last-activity socket) (lev:ev-now *evloop*))
        (let ((completedp (= (socket-sendfile-size socket)

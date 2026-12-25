@@ -18,5 +18,7 @@
    (:file "t/host-forms")
    (:file "t/transfer-encoding")
    (:file "t/two-lengths")
-   (:file "t/repeated-length"))
+   (:file "t/repeated-length")
+   (:file "t/short-file")
+   (:file "t/empty-file"))
   :perform (test-op (op c) (symbol-call '#:rove '#:run c)))
