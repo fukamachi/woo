@@ -396,11 +396,15 @@ unless *DEBUG* is true, log the error and close SOCKET, which can be NIL."
 (defmacro with-async-writing ((socket &key write-cb force-streaming) &body body)
   `(progn
      ,@body
-     (setf (socket-write-cb ,socket) ,write-cb)
-     ,(if force-streaming
-          `(unless (async-write ,socket)
-             (lev:ev-io-start *evloop* (socket-write-watcher ,socket)))
-          `(lev:ev-io-start *evloop* (socket-write-watcher ,socket)))))
+     ;; The watcher of a closed socket is freed.  SOCKET can be closed before BODY, and
+     ;; by a write in BODY or in ASYNC-WRITE.
+     (when (socket-open-p ,socket)
+       (setf (socket-write-cb ,socket) ,write-cb)
+       ,(if force-streaming
+            `(unless (or (async-write ,socket)
+                         (not (socket-open-p ,socket)))
+               (lev:ev-io-start *evloop* (socket-write-watcher ,socket)))
+            `(lev:ev-io-start *evloop* (socket-write-watcher ,socket))))))
 
 (defun send-static-file (socket fd size)
   (with-slots (sendfile-fd sendfile-size sendfile-offset) socket
