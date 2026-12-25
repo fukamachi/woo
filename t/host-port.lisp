@@ -34,7 +34,7 @@
   (ok (null *called*) "The application is not called")
   (ok (answers-p) "The server goes on answering"))
 
-(defun call-with-servers (function)
+(defun call-with-servers (function &optional (app #'app))
   "Call FUNCTION with a server of APP running, once for each of the four settings."
   (let ((clack.test:*clack-test-handler* :woo))
     (loop for (debug worker-num) in '((nil nil) (nil 2) (t nil) (t 2))
@@ -42,7 +42,7 @@
                    (clack.test:*clackup-additional-args*
                      `(:worker-num ,worker-num :use-default-middlewares nil)))
                (testing-app (format nil ":debug ~A, :worker-num ~A" debug worker-num)
-                   #'app
+                   app
                  (funcall function))))))
 
 (deftest host-port-tests

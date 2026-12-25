@@ -226,6 +226,17 @@ queued, or NIL and :FULL or :STOPPED. Callbacks for closed sockets are skipped."
   (:report (lambda (condition stream)
              (format stream "Invalid port in the Host header: ~S" (slot-value condition 'host)))))
 
+(define-condition invalid-content-length (invalid-request)
+  ((value :initarg :value))
+  (:report (lambda (condition stream)
+             (format stream "Invalid Content-Length header: ~S" (slot-value condition 'value)))))
+
+(define-condition invalid-transfer-encoding (invalid-request)
+  ((value :initarg :value))
+  (:report (lambda (condition stream)
+             (format stream "Transfer-Encoding does not end in chunked: ~S"
+                     (slot-value condition 'value)))))
+
 (defun http-version-keyword (major minor)
   (cond
     ((and (= major 1) (= minor 1)) :HTTP/1.1)
@@ -254,7 +265,9 @@ queued, or NIL and :FULL or :STOPPED. Callbacks for closed sockets are skipped."
                          (setf (http-major-version http) 0))
                        :header-callback
                        (lambda (headers)
-                         (declare (ignore headers))
+                         ;; Before the body: without these there is no telling where it ends.
+                         (check-transfer-encoding headers)
+                         (content-length-value headers)
                          (let ((content-length (http-content-length http)))
                            (when (and content-length (< *default-disk-limit* content-length))
                              (error 'buffer-limit-exceeded :limit *default-disk-limit*))))
@@ -303,6 +316,30 @@ queued, or NIL and :FULL or :STOPPED. Callbacks for closed sockets are skipped."
 
 ;;
 ;; Handling requests
+
+(defun content-length-value (headers)
+  "Return the Content-Length in HEADERS as an integer, or NIL if there is none."
+  (let ((value (gethash "content-length" headers)))
+    (when value
+      (let ((digits (string-right-trim '(#\Space #\Tab) value))) ; fast-http leaves them
+        ;; fast-http joins repeated headers with a comma, and takes an empty one for none.
+        (unless (integer-string-p digits)
+          (error 'invalid-content-length :value value))
+        (parse-integer digits)))))
+
+(defun check-transfer-encoding (headers)
+  "Signal INVALID-TRANSFER-ENCODING if HEADERS have a Transfer-Encoding whose last
+coding is not chunked.  fast-http takes such a request for one without a body, or for
+a chunked one if chunked is anywhere in the list."
+  (let ((value (gethash "transfer-encoding" headers)))
+    (when value
+      ;; Empty elements of the list don't count (RFC 9110 5.6.1).
+      (let* ((codings (string-right-trim '(#\Space #\Tab #\,) value))
+             (comma (position #\, codings :from-end t))
+             (last-coding (string-left-trim '(#\Space #\Tab)
+                                            (subseq codings (if comma (1+ comma) 0)))))
+        (unless (string-equal last-coding "chunked")
+          (error 'invalid-transfer-encoding :value value))))))
 
 (defun parse-port (string start)
   "Return the port number written in STRING from START to its end, or NIL if it isn't one."
@@ -392,13 +429,8 @@ queued, or NIL and :FULL or :STOPPED. Callbacks for closed sockets are skipped."
               :clack.streaming t
               :clack.nonblocking t
               :clack.io socket
-              :content-length (let ((content-length (gethash "content-length" headers)))
-                                (etypecase content-length
-                                  (string (if (integer-string-p content-length)
-                                              (parse-integer content-length)
-                                              (error "Invalid Content-Length header: ~S" content-length)))
-                                  (integer content-length)
-                                  (null nil)))
+              ;; The same check as before the body, on the headers the application gets.
+              :content-length (content-length-value headers)
               :content-type (gethash "content-type" headers)
               :headers headers)))))
 
