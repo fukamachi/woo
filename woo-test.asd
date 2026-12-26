@@ -34,5 +34,6 @@
    (:file "t/pipelined-close")
    (:file "t/pipelined-connection-close")
    (:file "t/socket-takeover")
-   (:file "t/pipelined-timeout"))
+   (:file "t/pipelined-timeout")
+   (:file "t/worker-start"))
   :perform (test-op (op c) (symbol-call '#:rove '#:run c)))
