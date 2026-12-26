@@ -1,6 +1,6 @@
-(include "sys/types.h" "sys/fcntl.h" "errno.h")
-#+freebsd
-(include "sys/socket.h")
+#+linux
+(define "_GNU_SOURCE")
+(include "sys/types.h" "sys/fcntl.h" "sys/socket.h" "poll.h" "errno.h")
 
 (in-package :woo.syscall)
 
@@ -17,6 +17,14 @@
 (constant (+O-NONBLOCK+ "O_NONBLOCK"))
 (constant (+F-GETFL+ "F_GETFL"))
 (constant (+F-SETFL+ "F_SETFL"))
+(constant (+MSG-PEEK+ "MSG_PEEK"))
+#+linux
+(constant (+POLLRDHUP+ "POLLRDHUP"))
+#+linux
+(cstruct pollfd "struct pollfd"
+  (fd "fd" :type :int)
+  (events "events" :type :short)
+  (revents "revents" :type :short))
 (constant (EWOULDBLOCK "EWOULDBLOCK"))
 (constant (EPIPE "EPIPE"))
 (constant (EINTR "EINTR"))

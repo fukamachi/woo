@@ -10,10 +10,14 @@
   (:import-from :woo.ev.socket
                 :make-socket
                 :close-socket
+                :with-connection-guard
                 :socket-ssl-handle
+                #-woo-no-ssl :call-ssl
                 :socket-fd
+                :socket-open-p
                 :socket-read-cb
                 :socket-read-watcher
+                :socket-read-paused-p
                 :socket-timeout-timer
                 :socket-last-activity)
   (:import-from :woo.ev.condition
@@ -91,36 +95,34 @@
 (declaim (type double-float *connection-timeout*))
 (defvar *connection-timeout* (coerce (* 15 60) 'double-float))
 
-(define-c-callback tcp-read-cb :void ((evloop :pointer) (watcher :pointer) (events :int))
-  (declare (ignore evloop events))
-  (let* ((fd (io-fd watcher))
-         (buffer-len (length *input-buffer*))
-         (socket (deref-data-from-pointer fd))
-         (read-cb (socket-read-cb socket))
-         (ssl-handle (socket-ssl-handle socket)))
+(defun read-from-socket (socket fd)
+  (let ((buffer-len (length *input-buffer*))
+        (read-cb (socket-read-cb socket))
+        (ssl-handle (socket-ssl-handle socket)))
     (loop
-      (let ((n
-              #+woo-no-ssl
-              (wsys:read fd (static-vectors:static-vector-pointer *input-buffer*) buffer-len)
-              #-woo-no-ssl
-              (if ssl-handle
-                  (cl+ssl::ssl-read ssl-handle (static-vectors:static-vector-pointer *input-buffer*) buffer-len)
-                  (wsys:read fd (static-vectors:static-vector-pointer *input-buffer*) buffer-len))))
-        (declare (type fixnum n))
+      (multiple-value-bind (n ssl-error)
+          #+woo-no-ssl
+          (wsys:read fd (static-vectors:static-vector-pointer *input-buffer*) buffer-len)
+          #-woo-no-ssl
+          (if ssl-handle
+              (call-ssl #'cl+ssl::ssl-read socket
+                        (static-vectors:static-vector-pointer *input-buffer*) buffer-len)
+              (wsys:read fd (static-vectors:static-vector-pointer *input-buffer*) buffer-len))
+        (declare (type fixnum n)
+                 (ignorable ssl-error))
         (case n
           (-1
            (if ssl-handle
                #+woo-no-ssl (close-socket socket)
                #-woo-no-ssl
-               (let ((errno (cl+ssl::ssl-get-error ssl-handle n)))
-                 (declare (type fixnum errno))
+               (locally (declare (type fixnum ssl-error))
                  (cond
-                   ((or (= errno cl+ssl::+ssl-error-zero-return+)
-                        (= errno cl+ssl::+ssl-error-ssl+))
+                   ((or (= ssl-error cl+ssl::+ssl-error-zero-return+)
+                        (= ssl-error cl+ssl::+ssl-error-ssl+))
                     (close-socket socket))
-                   ((= errno cl+ssl::+ssl-error-want-read+))
+                   ((= ssl-error cl+ssl::+ssl-error-want-read+))
                    (t
-                    (vom:error "Unexpected error (Code: ~D)" errno)
+                    (vom:error "Unexpected error (Code: ~D)" ssl-error)
                     (close-socket socket))))
                (let ((errno (wsys:errno)))
                  (declare (type fixnum errno))
@@ -148,8 +150,19 @@
            (setf (socket-last-activity socket) (lev:ev-now *evloop*))
            (when read-cb
              (funcall (the function read-cb) socket *input-buffer* :start 0 :end n))
-           (unless (= n buffer-len)
+           ;; READ-CB can close SOCKET.  Its TLS handle is free then, and its descriptor
+           ;; can be another connection's.
+           (unless (and (= n buffer-len)
+                        (socket-open-p socket)
+                        (not (socket-read-paused-p socket)))
              (return))))))))
+
+(define-c-callback tcp-read-cb :void ((evloop :pointer) (watcher :pointer) (events :int))
+  (declare (ignore evloop events))
+  (let* ((fd (io-fd watcher))
+         (socket (deref-data-from-pointer fd)))
+    (with-connection-guard (socket)
+      (read-from-socket socket fd))))
 
 (define-c-callback timeout-cb :void ((evloop :pointer) (timer :pointer) (events :int))
   (declare (ignore events))
@@ -228,16 +241,23 @@
       (otherwise
        #-linux (set-fd-nonblock client-fd t)
 
-       ;; In case the client disappeared before closing the socket,
-       ;; a socket object remains in the data registry.
-       ;; I need to check if OS is gonna reuse the file descriptor.
-       (let ((existing-socket (deref-data-from-pointer client-fd)))
-         (when existing-socket
-           (close-socket existing-socket)))
-       (multiple-value-bind (remote-addr remote-port)
-           (get-remote-addr-and-port)
-         (let ((socket (make-socket :fd client-fd :tcp-read-cb 'tcp-read-cb
-                                    :remote-addr remote-addr :remote-port remote-port)))
+       (let ((socket nil))
+         (with-connection-guard (socket)
+           (unwind-protect
+                (progn
+                  ;; In case the client disappeared before closing the socket,
+                  ;; a socket object remains in the data registry.
+                  ;; I need to check if OS is gonna reuse the file descriptor.
+                  (let ((existing-socket (deref-data-from-pointer client-fd)))
+                    (when existing-socket
+                      (close-socket existing-socket)))
+                  (multiple-value-bind (remote-addr remote-port)
+                      (get-remote-addr-and-port)
+                    (setf socket
+                          (make-socket :fd client-fd :tcp-read-cb 'tcp-read-cb
+                                       :remote-addr remote-addr :remote-port remote-port))))
+             (unless socket
+               (wsys:close client-fd)))
            (let* ((callbacks (callbacks fd))
                   (read-cb (getf callbacks :read-cb))
                   (connect-cb (getf callbacks :connect-cb)))

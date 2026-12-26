@@ -103,6 +103,12 @@
   (setf *raw-body* (getf env :raw-body))
   :invalid-response)
 
+(defun replaced-body-app (env)
+  (setf *raw-body* (getf env :raw-body)
+        ;; In place, as lack.request does.
+        (getf env :raw-body) (make-concatenated-stream))
+  '(200 (:content-type "text/plain") ("ok")))
+
 (deftest body-limit-tests
   (let ((clack.test:*clack-test-handler* :woo))
     (with-body-limits
@@ -150,6 +156,13 @@
                 "The body is buffered in a file"))
           (ok (wait-until (lambda () (null (new-body-files before))))
               "The file is deleted when the connection closes")))
+
+      (testing-app "An application that replaces the body in the environment"
+          #'replaced-body-app
+        (setf *raw-body* nil)
+        (ok (equal "ok" (dex:post (localhost) :content "body")))
+        (ok (wait-until (lambda () (and *raw-body* (not (open-stream-p *raw-body*)))))
+            "The body Woo made is closed"))
 
       (let ((clack.test:*enable-debug* nil))
         (testing-app "A response Woo fails to handle"

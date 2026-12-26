@@ -51,6 +51,35 @@
               0
               (fcntl-setfl fd new-flags))))))
 
+#+linux
+(defcfun (%poll "poll") :int
+  (fds :pointer)
+  (nfds :unsigned-long)
+  (timeout :int))
+
+#-linux
+(defcfun (%recv "recv") ssize-t
+  (fd :int)
+  (buf :pointer)
+  (count size-t)
+  (flags :int))
+
+(defun peer-closed-p (fd)
+  "True if the peer of the socket FD, which is non-blocking, has closed the connection.
+Reads nothing.  Outside Linux, data that is not read yet hides it."
+  #+linux
+  (cffi:with-foreign-object (pollfd '(:struct pollfd))
+    (cffi:with-foreign-slots ((events revents) pollfd (:struct pollfd))
+      (setf (cffi:foreign-slot-value pollfd '(:struct pollfd) 'fd) fd
+            events +POLLRDHUP+
+            revents 0)
+      ;; POLLHUP and POLLERR are reported too.
+      (and (plusp (%poll pollfd 1 0))
+           (/= 0 revents))))
+  #-linux
+  (cffi:with-foreign-object (buffer :char)
+    (= 0 (%recv fd buffer 1 +MSG-PEEK+))))
+
 (defcfun (fork "fork") pid-t)
 
 (defcfun (memset "memset") :pointer

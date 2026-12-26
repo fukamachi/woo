@@ -23,10 +23,12 @@
       (ssl-set-accept-state handle)
       (when *default-cipher-list*
         (ssl-set-cipher-list handle *default-cipher-list*))
-      (setf (socket-ssl-handle socket) handle)
       (with-pem-password ((or ssl-key-password ""))
         (install-key-and-cert
          handle
          ssl-key-file
          ssl-cert-file))
+      ;; Last: WITH-NEW-SSL frees the handle after an error, and CLOSE-SOCKET frees the
+      ;; one SOCKET has.
+      (setf (socket-ssl-handle socket) handle)
       socket)))
