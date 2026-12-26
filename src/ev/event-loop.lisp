@@ -116,14 +116,14 @@
      (unwind-protect (progn
                        ,@body
                        (lev:ev-run *evloop* 0))
+       ,@(when cleanup-fn
+           `((funcall ,cleanup-fn)))
        (when *dispatcher* (stop-dispatcher *dispatcher*))
        (let ((close-socket-fn (intern #.(string :close-socket) (find-package #.(string :woo.ev.socket)))))
          (maphash (lambda (fd socket)
                     (declare (ignore fd))
                     (funcall close-socket-fn socket))
                   *data-registry*))
-       ,@(when cleanup-fn
-           `((funcall ,cleanup-fn)))
        (free-static-vector *input-buffer*)
        (cffi:foreign-free *evloop*))))
 
