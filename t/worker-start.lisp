@@ -136,15 +136,16 @@ call the original as START, without arguments."
           (ignore-errors (usocket:socket-close socket))))))
 
 (defun start-requests (server count)
-  "Make COUNT connections at the same time.  Return a function that returns their results."
+  "Make COUNT connections at the same time.  Return a function that returns their results.
+The ones that have none after TIMEOUT seconds are :RUNNING."
   (let* ((results (make-list count :initial-element :running))
          (threads (loop for cell on results
                         collect (let ((cell cell))
                                   (bt2:make-thread
                                    (lambda () (setf (car cell) (request server)))
                                    :name "worker-start-client")))))
-    (lambda ()
-      (wait-until (lambda () (notany #'bt2:thread-alive-p threads)) :timeout 40)
+    (lambda (&optional (timeout 40))
+      (wait-until (lambda () (notany #'bt2:thread-alive-p threads)) :timeout timeout)
       results)))
 
 (defun all-p (result results)
@@ -258,3 +259,74 @@ call the original as START, without arguments."
           (ok (stop-server server) "The server stops while the replacement starts")
           (sleep 3)
           (ok (null (worker-threads)) "The replacement does not run later"))))))
+
+(defun call-with-held-workers (number body)
+  "Call BODY while the first NUMBER workers that get a connection are not told of it, so that
+their connections stay queued.  BODY gets a function that returns the threads of these workers,
+and one that returns how many connections were queued on them."
+  (let ((held '())
+        (queued 0))
+    (call-with-function
+     'woo.worker::notify-new-job
+     (lambda (original)
+       ;; The cluster is locked in here.
+       (lambda (worker)
+         (when (< (length held) number)
+           (pushnew worker held))
+         (if (member worker held)
+             (incf queued)
+             (funcall original worker))))
+     (lambda ()
+       (funcall body
+                (lambda () (mapcar #'woo.worker::worker-thread held))
+                (lambda () queued))))))
+
+(defmacro with-queued-connections ((results threads server worker-num held-num) &body body)
+  "Run BODY with 4 connections made to SERVER.  The ones on HELD-NUM of its workers are queued.
+RESULTS returns the results of all 4, and THREADS is a list of the threads of these workers.
+Call RESULTS with less than the 10 seconds of REQUEST: a TLS client that gives up is :CLOSED."
+  (let ((held-threads (gensym "HELD-THREADS"))
+        (queued (gensym "QUEUED"))
+        (expected (gensym "EXPECTED")))
+    `(call-with-held-workers
+      ,held-num
+      (lambda (,held-threads ,queued)
+        (let ((,results (start-requests ,server 4))
+              (,expected (/ (* 4 ,held-num) ,worker-num)))
+          (ok (wait-until (lambda () (= ,expected (funcall ,queued))) :timeout 20)
+              (format nil "~D of 4 connections are queued on ~D of ~D workers"
+                      ,expected ,held-num ,worker-num))
+          (let ((,threads (funcall ,held-threads)))
+            ,@body))))))
+
+(deftest queued-connection-tests
+  (do-servers (worker-num tls)
+    (loop for held-num from 1 to worker-num
+          do (with-server (server worker-num tls)
+               (with-queued-connections (results threads server worker-num held-num)
+                 (mapc #'bt2:destroy-thread threads)
+                 (let ((results (funcall results 8)))
+                   (ok (all-p :answered results)
+                       (format nil "All are answered after these workers died: ~S" results))))
+               (ok (wait-until (lambda () (= worker-num (length (worker-threads)))))
+                   "The number of workers is as before")))))
+
+(deftest queued-connection-without-replacement-tests
+  (dolist (tls '(nil t))
+    (testing (if tls "TLS" "plain")
+      (with-server (server 1 tls)
+        (with-queued-connections (results threads server 1 1)
+          (with-worker-threads (run) nil
+            (mapc #'bt2:destroy-thread threads)
+            (let ((results (funcall results 8)))
+              (ok (all-p :closed results)
+                  (format nil "All are closed if the replacement fails: ~S" results)))))))))
+
+(deftest queued-connection-stop-tests
+  (do-servers (worker-num tls)
+    (with-server (server worker-num tls)
+      (with-queued-connections (results threads server worker-num worker-num)
+        (ok (stop-server server) "The server stops")
+        (let ((results (funcall results 8)))
+          (ok (all-p :closed results)
+              (format nil "All are closed when the server stops: ~S" results)))))))

@@ -135,17 +135,42 @@
         while job
         do (process-job worker job)))
 
+(defun assign-job (cluster job)
+  "Give JOB to a running worker, or have it wait for a starting one.  Return NIL if there is
+neither.  Call it with the lock of CLUSTER."
+  (let ((worker (pop (cluster-running-workers cluster))))
+    (cond
+      (worker
+       (setf (cluster-running-workers cluster)
+             (append (cluster-running-workers cluster) (list worker)))
+       (add-job worker job)
+       (notify-new-job worker)
+       t)
+      ((and (not (cluster-stopping-p cluster))
+            (some #'worker-starting-p (cluster-workers cluster)))
+       (setf (cluster-waiting-jobs cluster)
+             (append (cluster-waiting-jobs cluster) (list job)))
+       t))))
+
 (defun retire-worker (cluster worker)
-  "Give WORKER no more connections.  If it has died, return the worker to start in its place."
+  "Give WORKER no more connections, and the ones in its queue to other workers.  If it has died,
+return the worker to start in its place."
   (with-cluster-lock (cluster)
     (let ((died (and (eq (worker-status worker) :running)
                      (not (cluster-stopping-p cluster)))))
       (setf (worker-status worker) :stopped
             (cluster-running-workers cluster)
             (remove worker (cluster-running-workers cluster)))
-      (when died
-        (vom:debug "[~D] Worker has died" (worker-id worker))
-        (add-worker cluster)))))
+      (prog1 (when died
+               (vom:debug "[~D] Worker has died" (worker-id worker))
+               (add-worker cluster))
+        ;; After ADD-WORKER, so that they can wait for the new worker.
+        (loop with queue = (worker-queue worker)
+              until (queue-empty-p queue)
+              do (let ((job (dequeue queue)))
+                   (unless (assign-job cluster job)
+                     ;; CLOSE-ABANDONED-JOBS closes it.
+                     (push job (cluster-waiting-jobs cluster)))))))))
 
 (defun close-jobs (jobs)
   (when jobs
@@ -155,10 +180,11 @@
       (mapc #'wev:close-socket jobs))))
 
 (defun close-abandoned-jobs (cluster)
-  "Close the waiting connections if no worker is left to take them."
+  "Close the waiting connections if CLUSTER is stopping or no worker is left to take them."
   (close-jobs (with-cluster-lock (cluster)
-                (unless (or (cluster-running-workers cluster)
-                            (some #'worker-starting-p (cluster-workers cluster)))
+                (when (or (cluster-stopping-p cluster)
+                          (not (or (cluster-running-workers cluster)
+                                   (some #'worker-starting-p (cluster-workers cluster)))))
                   (shiftf (cluster-waiting-jobs cluster) nil)))))
 
 (defun run-worker (cluster worker)
@@ -217,19 +243,7 @@
 
 (defun add-job-to-cluster (cluster job)
   (unless (with-cluster-lock (cluster)
-            (let ((worker (pop (cluster-running-workers cluster))))
-              (cond
-                (worker
-                 (setf (cluster-running-workers cluster)
-                       (append (cluster-running-workers cluster) (list worker)))
-                 (add-job worker job)
-                 (notify-new-job worker)
-                 t)
-                ((and (not (cluster-stopping-p cluster))
-                      (some #'worker-starting-p (cluster-workers cluster)))
-                 (setf (cluster-waiting-jobs cluster)
-                       (append (cluster-waiting-jobs cluster) (list job)))
-                 t))))
+            (assign-job cluster job))
     (vom:error "No worker to take a connection")
     (wev:close-socket job)))
 
