@@ -89,9 +89,7 @@
     (lev:ev-async-start evloop stop-async)))
 
 (defun finalize-worker (worker)
-  (with-slots (evloop queue dequeue-async stop-async) worker
-    (unless (queue-empty-p queue)
-      (vom:warn "Finalizing a worker having some jobs."))
+  (with-slots (evloop dequeue-async stop-async) worker
     (when dequeue-async
       (cffi:foreign-free dequeue-async))
     (when stop-async
