@@ -262,10 +262,10 @@ The ones that have none after TIMEOUT seconds are :RUNNING."
           (ok (null (worker-threads)) "The replacement does not run later"))))))
 
 (defun call-with-held-workers (number body)
-  "Call BODY, which starts a server, and hold the first NUMBER workers that get a connection:
-they are not told of it, so that their connections stay queued.  BODY gets a function that
-returns the threads of these workers.  It also gets a function that returns how many connections
-were queued on them."
+  "Call BODY, which starts a server, and hold the first NUMBER workers that get a connection.
+These workers are not told of it, so that their connections stay queued.  BODY gets a function
+that returns the threads of these workers.  It also gets a function that returns how many
+connections were queued on them."
   ;; A worker is known by the watcher that is sent to for a connection.  It is stopped through
   ;; another one, which is not held.
   (let ((lock (bt2:make-lock))
