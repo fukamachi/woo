@@ -111,8 +111,16 @@ call the original as START, without arguments."
   "Connect to SERVER as soon as it accepts connections, or return NIL after 20 seconds."
   (loop repeat 2000
         do (handler-case
-               (return (usocket:socket-connect "127.0.0.1" (server-port server)
-                                               :element-type '(unsigned-byte 8)))
+               (let ((socket (usocket:socket-connect "127.0.0.1" (server-port server)
+                                                     :element-type '(unsigned-byte 8))))
+                 ;; The kernel may pick the server's port as ours, connecting the socket to itself.
+                 (if (eql (usocket:get-local-port socket) (server-port server))
+                     (progn
+                       ;; Without this, TIME_WAIT would keep the server from binding the port.
+                       (setf (sb-bsd-sockets:sockopt-reuse-address (usocket:socket socket)) t)
+                       (usocket:socket-close socket)
+                       (sleep 0.01))
+                     (return socket)))
              (error () (sleep 0.01)))))
 
 (defun request (server)
